@@ -723,7 +723,9 @@ export const SettingsPage: React.FC<{
       const info = await window.inknexus.updater.check()
       setUpdateInfo(info)
     } catch (err) {
-      toast.error(`检查更新失败：${err instanceof Error ? err.message : String(err)}`)
+      const raw = err instanceof Error ? err.message : String(err)
+      const clean = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+      toast.error(`检查更新失败：${clean}`)
     } finally {
       setCheckingUpdate(false)
     }

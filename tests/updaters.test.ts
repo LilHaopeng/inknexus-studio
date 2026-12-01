@@ -220,4 +220,44 @@ describe('Semver update comparison, staged updates, Skill pinning & @LilHaopeng 
     ).rejects.toThrow(/网络请求失败（ECONNREFUSED - proxy refused）/)
     expect(fs.existsSync(path.join(tmpFailDir, 'updates', 'Setup-2.1.8.exe.part'))).toBe(false)
   })
+
+  it('falls back seamlessly to rate-limit-free github.com/releases/latest when GitHub API returns HTTP 403', async () => {
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-upd-403-'))
+    tempDirs.push(tmpAppData)
+
+    const rateLimitedFetch = vi.fn(async (url: string | URL | Request) => {
+      const u = String(url)
+      if (u.includes('api.github.com/repos/')) {
+        return new Response('{"message":"API rate limit exceeded"}', { status: 403 })
+      }
+      if (u.endsWith('/releases/latest')) {
+        const res = new Response(
+          '<div class="markdown-body my-3"><h2>墨枢 v2.1.9 更新</h2><ul><li>修复 403 限流回退</li></ul></div>',
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        )
+        Object.defineProperty(res, 'url', {
+          value: 'https://github.com/LilHaopeng/inknexus-studio/releases/tag/v2.1.9'
+        })
+        return res
+      }
+      if (u.includes('/releases/expanded_assets/v2.1.9')) {
+        return new Response(
+          '<ul><li><a href="/LilHaopeng/inknexus-studio/releases/download/v2.1.9/InkNexus.Studio.Setup.2.1.9.exe">InkNexus.Studio.Setup.2.1.9.exe</a><span>90.5 MB</span></li></ul>',
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const updater = new AppUpdaterService(tmpAppData, rateLimitedFetch)
+    const info = await updater.checkForUpdates()
+    expect(info.latestVersion).toBe('2.1.9')
+    expect(info.hasUpdate).toBe(true)
+    expect(info.assetName).toBe('InkNexus.Studio.Setup.2.1.9.exe')
+    expect(info.downloadUrl).toBe(
+      'https://github.com/LilHaopeng/inknexus-studio/releases/download/v2.1.9/InkNexus.Studio.Setup.2.1.9.exe'
+    )
+    expect(info.assetSize).toBeGreaterThan(90 * 1024 * 1024)
+    expect(info.releaseNotes).toContain('修复 403 限流回退')
+  })
 })

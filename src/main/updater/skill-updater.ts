@@ -168,12 +168,36 @@ export class SkillUpdaterService {
   }
 
   private async fetchCommitSha(owner: string, repo: string): Promise<{ sha?: string; branch: string }> {
-    const headers = { 'User-Agent': 'InkNexus-Studio-Updater', Accept: 'application/vnd.github+json' }
+    const apiHeaders: Record<string, string> = {
+      'User-Agent': 'InkNexus-Studio-Updater',
+      Accept: 'application/vnd.github+json'
+    }
+    const ghToken = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim()
+    if (ghToken) apiHeaders.Authorization = `Bearer ${ghToken}`
+
     for (const branch of ['main', 'master']) {
+      // 1. Rate-limit-free GitHub Atom feed first (avoids burning 60/hr unauthenticated REST quota)
+      try {
+        const atomRes = await this.smartFetch(
+          `https://github.com/${owner}/${repo}/commits/${branch}.atom`,
+          { headers: { 'User-Agent': 'InkNexus-Studio-Updater', Accept: 'application/atom+xml' } }
+        )
+        if (atomRes.ok) {
+          const xml = await atomRes.text()
+          const shaMatch = xml.match(/Commit\/([0-9a-f]{7,40})/i)
+          if (shaMatch?.[1]) {
+            return { sha: shaMatch[1].slice(0, 8), branch }
+          }
+        }
+      } catch {
+        // Fall through to REST API fallback
+      }
+
+      // 2. Fallback: GitHub REST commits API
       try {
         const res = await this.smartFetch(
           `https://api.github.com/repos/${owner}/${repo}/commits/${branch}`,
-          { headers }
+          { headers: apiHeaders }
         )
         if (res.ok) {
           const json = (await res.json()) as { sha?: string }
@@ -188,17 +212,48 @@ export class SkillUpdaterService {
 
   private async fetchRemoteSkillMd(owner: string, repo: string, preferredBranch = 'main'): Promise<string | null> {
     const branches = preferredBranch === 'master' ? ['master', 'main'] : ['main', 'master']
+    const apiHeaders: Record<string, string> = {
+      'User-Agent': 'InkNexus-Studio-Updater',
+      Accept: 'application/vnd.github+json'
+    }
+    const ghToken = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim()
+    if (ghToken) apiHeaders.Authorization = `Bearer ${ghToken}`
+
     for (const branch of branches) {
-      // 1. Primary: GitHub REST contents API (much more reliable where raw.githubusercontent.com resets)
+      // 1. Primary (rate-limit-free): raw.githubusercontent.com
+      try {
+        const rawRes = await this.smartFetch(
+          `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/SKILL.md`,
+          { headers: { 'User-Agent': 'InkNexus-Studio-Updater' } }
+        )
+        if (rawRes.ok) {
+          return await rawRes.text()
+        }
+      } catch {
+        // Fall through to github.com raw & REST API
+      }
+
+      // 2. Secondary (rate-limit-free): github.com raw redirect
+      try {
+        const webRawRes = await this.smartFetch(
+          `https://github.com/${owner}/${repo}/raw/${branch}/SKILL.md`,
+          { headers: { 'User-Agent': 'InkNexus-Studio-Updater' }, redirect: 'follow' }
+        )
+        if (webRawRes.ok) {
+          const text = await webRawRes.text()
+          if (text && !text.trimStart().startsWith('<!DOCTYPE html')) {
+            return text
+          }
+        }
+      } catch {
+        // Fall through to REST API
+      }
+
+      // 3. Tertiary: GitHub REST contents API (helpful where raw.githubusercontent.com resets)
       try {
         const apiRes = await this.smartFetch(
           `https://api.github.com/repos/${owner}/${repo}/contents/SKILL.md?ref=${branch}`,
-          {
-            headers: {
-              'User-Agent': 'InkNexus-Studio-Updater',
-              Accept: 'application/vnd.github+json'
-            }
-          }
+          { headers: apiHeaders }
         )
         if (apiRes.ok) {
           const contentType = apiRes.headers.get('content-type') || ''
@@ -215,19 +270,6 @@ export class SkillUpdaterService {
           }
         }
       } catch {
-        // Fall through to raw fallback
-      }
-
-      // 2. Secondary: raw.githubusercontent.com fallback
-      try {
-        const rawRes = await this.smartFetch(
-          `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/SKILL.md`,
-          { headers: { 'User-Agent': 'InkNexus-Studio-Updater' } }
-        )
-        if (rawRes.ok) {
-          return await rawRes.text()
-        }
-      } catch {
         // Try next branch
       }
     }
@@ -235,13 +277,19 @@ export class SkillUpdaterService {
   }
 
   private async fetchRepoZipBuffer(owner: string, repo: string): Promise<{ buffer: Buffer | null; lastStatus?: number }> {
-    const headers = { 'User-Agent': 'InkNexus-Studio-Updater', Accept: 'application/vnd.github+json' }
+    const headers: Record<string, string> = {
+      'User-Agent': 'InkNexus-Studio-Updater',
+      Accept: 'application/vnd.github+json'
+    }
+    const ghToken = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim()
+    if (ghToken) headers.Authorization = `Bearer ${ghToken}`
+
     let lastStatus: number | undefined
     for (const branch of ['main', 'master']) {
-      // Primary: GitHub API zipball (routes through api.github.com)
+      // Rate-limit-free archive download first, REST zipball second
       const candidates = [
-        `https://api.github.com/repos/${owner}/${repo}/zipball/${branch}`,
-        `https://github.com/${owner}/${repo}/archive/refs/heads/${branch}.zip`
+        `https://github.com/${owner}/${repo}/archive/refs/heads/${branch}.zip`,
+        `https://api.github.com/repos/${owner}/${repo}/zipball/${branch}`
       ]
       for (const url of candidates) {
         try {
