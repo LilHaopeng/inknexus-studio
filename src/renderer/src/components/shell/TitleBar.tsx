@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Bell,
   Check,
@@ -43,7 +44,7 @@ const DoubleSquareRestoreIcon: React.FC = () => (
   </svg>
 )
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenExport,
   onOpenVersions,
   onOpenOnboarding
@@ -63,7 +64,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     localAgents,
     setLocalAgents,
     apiConfigs
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      page: s.page,
+      activeProject: s.activeProject,
+      config: s.config,
+      setConfig: s.setConfig,
+      activeWorks: s.activeWorks,
+      agentSessions: s.agentSessions,
+      projects: s.projects,
+      setPage: s.setPage,
+      agentSelection: s.agentSelection,
+      setAgentSelection: s.setAgentSelection,
+      agentsDiscovered: s.agentsDiscovered,
+      localAgents: s.localAgents,
+      setLocalAgents: s.setLocalAgents,
+      apiConfigs: s.apiConfigs
+    }))
+  )
   const { t } = useI18n()
   const [maximized, setMaximized] = useState(false)
   const [connOpen, setConnOpen] = useState(false)
@@ -415,4 +433,5 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   )
-}
+})
+TitleBar.displayName = 'TitleBar'

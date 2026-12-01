@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
+import { useContainerWidth } from '../hooks/useContainerWidth'
 import { toast } from 'sonner'
 import {
   AlertTriangle,
@@ -421,7 +423,68 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     streamingWorkflowSteps,
     setStreamingState,
     appendOrUpdateStreamingToolLog
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      config: s.config,
+      setConfig: s.setConfig,
+      projects: s.projects,
+      setProjects: s.setProjects,
+      activeProject: s.activeProject,
+      setActiveProject: s.setActiveProject,
+      assets: s.assets,
+      setAssets: s.setAssets,
+      canonLocks: s.canonLocks,
+      setCanonLocks: s.setCanonLocks,
+      openTabs: s.openTabs,
+      activeTabRelPath: s.activeTabRelPath,
+      openOrFocusTab: s.openOrFocusTab,
+      updateTabContent: s.updateTabContent,
+      annotations: s.annotations,
+      setAnnotations: s.setAnnotations,
+      setPendingProposal: s.setPendingProposal,
+      setContextSlices: s.setContextSlices,
+      setReviewHistory: s.setReviewHistory,
+      setPage: s.setPage,
+      agentSelection: s.agentSelection,
+      setAgentSelection: s.setAgentSelection,
+      reviewMode: s.reviewMode,
+      setReviewMode: s.setReviewMode,
+      agentSessions: s.agentSessions,
+      setAgentSessions: s.setAgentSessions,
+      upsertAgentSession: s.upsertAgentSession,
+      activeAgentSessionId: s.activeAgentSessionId,
+      setActiveAgentSessionId: s.setActiveAgentSessionId,
+      agentHomeRightTab: s.agentHomeRightTab,
+      setAgentHomeRightTab: s.setAgentHomeRightTab,
+      agentHomeRightOpen: s.agentHomeRightOpen,
+      setAgentHomeRightOpen: s.setAgentHomeRightOpen,
+      agentHomeRightUnread: s.agentHomeRightUnread,
+      setAgentHomeRightUnread: s.setAgentHomeRightUnread,
+      agentHomeRightAcknowledgedSessions: s.agentHomeRightAcknowledgedSessions,
+      liveTelemetry: s.liveTelemetry,
+      setLiveTelemetry: s.setLiveTelemetry,
+      pendingAnnotationHandoff: s.pendingAnnotationHandoff,
+      setPendingAnnotationHandoff: s.setPendingAnnotationHandoff,
+      pendingShelfLaunch: s.pendingShelfLaunch,
+      setPendingShelfLaunch: s.setPendingShelfLaunch,
+      activeWorks: s.activeWorks,
+      swarmJobs: s.swarmJobs,
+      localAgents: s.localAgents,
+      apiConfigs: s.apiConfigs,
+      isGenerating: s.isGenerating,
+      streamingSessionId: s.streamingSessionId,
+      streamingText: s.streamingText,
+      streamingThinking: s.streamingThinking,
+      streamingMemberRole: s.streamingMemberRole,
+      statusText: s.statusText,
+      streamingStartedAt: s.streamingStartedAt,
+      streamingStepStartedAt: s.streamingStepStartedAt,
+      streamingToolLogs: s.streamingToolLogs,
+      streamingWorkflowSteps: s.streamingWorkflowSteps,
+      setStreamingState: s.setStreamingState,
+      appendOrUpdateStreamingToolLog: s.appendOrUpdateStreamingToolLog
+    }))
+  )
 
   // Parametric composer state
   const [mode, setMode] = useState<CreationMode>('long-novel')
@@ -489,6 +552,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
 
   const chatTranscriptRef = useRef<HTMLDivElement>(null)
   const chatEndRef = useRef<HTMLDivElement>(null)
+  const rightPaneRef = useRef<HTMLElement>(null)
+  const rightPaneWidth = useContainerWidth(rightPaneRef)
+  const isRightNarrow = rightPaneWidth > 0 && rightPaneWidth < 430
+  const isRightOverlayAssets = rightPaneWidth > 0 && rightPaneWidth < 560
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null)
   const writingSettingsPopoverRef = useRef<HTMLDivElement>(null)
   const writingSettingsBtnRef = useRef<HTMLButtonElement>(null)
@@ -549,7 +616,30 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     [annotations, activeTabRelPath]
   )
 
-  // Sync creation params from selected session when switching sessions
+  const activeCreationParamsKey = useMemo(() => {
+    if (!activeSession) return ''
+    const cp = activeSession.creationParams
+    return JSON.stringify([
+      activeSession.id,
+      activeSession.projectRoots.length,
+      cp?.mode,
+      cp?.subTemplate,
+      cp?.targetWordCount,
+      cp?.wordCountToleranceMode,
+      cp?.wordCountTolerancePct,
+      cp?.deliveryBatchMode,
+      cp?.deliveryChapterCount,
+      cp?.chapterAllocationMode,
+      cp?.plannedChapterCount,
+      cp?.wordsPerChapter,
+      cp?.reviewMode,
+      cp?.writingStyle,
+      cp?.writingStyleCustom,
+      cp?.genreExplicitlyChosen
+    ])
+  }, [activeSession])
+
+  // Sync creation params only when switching sessions or when creationParams actually change
   useEffect(() => {
     if (!activeSession) return
     if (activeSession.creationParams) {
@@ -572,12 +662,15 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           activeSession.projectRoots.length > 0
       )
     }
+    setSpecLocked(hasConfirmedSpec)
+  }, [activeCreationParamsKey, hasConfirmedSpec])
+
+  useEffect(() => {
     setWritingSettingsOpen(false)
-    if (activeSession.messages.length === 0) {
+    if (activeSession && activeSession.messages.length === 0) {
       setWelcomeGreeting((prev) => pickRandomGreeting(prev))
     }
-    setSpecLocked(hasConfirmedSpec)
-  }, [activeSession?.id, activeSession?.updatedAt, hasConfirmedSpec])
+  }, [activeSession?.id])
 
   useEffect(() => {
     setEditingMsgId(null)
@@ -757,6 +850,68 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       void initSessions()
     }
 
+    let projectScanTimer: ReturnType<typeof setTimeout> | null = null
+    let lastProjectScanSig = ''
+    let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null
+    const pendingDelta = {
+      text: '',
+      thinking: '',
+      sessionId: null as string | null,
+      statusText: null as string | null
+    }
+
+    const flushPendingDeltas = () => {
+      if (deltaFlushTimer !== null) {
+        clearTimeout(deltaFlushTimer)
+        deltaFlushTimer = null
+      }
+      if (!pendingDelta.text && !pendingDelta.thinking) return
+      const addText = pendingDelta.text
+      const addThinking = pendingDelta.thinking
+      const nextSessionId = pendingDelta.sessionId
+      const nextStatus = pendingDelta.statusText
+      pendingDelta.text = ''
+      pendingDelta.thinking = ''
+      pendingDelta.sessionId = null
+      pendingDelta.statusText = null
+
+      const st = useStudioStore.getState()
+      const now = Date.now()
+      setStreamingState({
+        streamingSessionId: nextSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId,
+        ...(addThinking ? { streamingThinking: st.streamingThinking + addThinking } : {}),
+        ...(addText ? { streamingText: st.streamingText + addText } : {}),
+        streamingStartedAt: st.streamingStartedAt ?? now,
+        streamingStepStartedAt:
+          (addText ? st.streamingText : st.streamingThinking)
+            ? st.streamingStepStartedAt ?? now
+            : now,
+        ...(nextStatus ? { statusText: nextStatus } : {})
+      })
+    }
+
+    const resetPendingDeltas = () => {
+      if (deltaFlushTimer !== null) {
+        clearTimeout(deltaFlushTimer)
+        deltaFlushTimer = null
+      }
+      pendingDelta.text = ''
+      pendingDelta.thinking = ''
+      pendingDelta.sessionId = null
+      pendingDelta.statusText = null
+    }
+
+    const scheduleProjectScan = (sig: string) => {
+      if (sig === lastProjectScanSig) return
+      lastProjectScanSig = sig
+      if (projectScanTimer !== null) clearTimeout(projectScanTimer)
+      projectScanTimer = setTimeout(() => {
+        projectScanTimer = null
+        if (cancelled) return
+        void window.inknexus.projects.scan().then(setProjects).catch(() => {})
+      }, 2200)
+    }
+
     const unsubSwarm = swarmBoard?.onSessionUpdate
       ? swarmBoard.onSessionUpdate((updated) => {
           upsertAgentSession(updated)
@@ -768,29 +923,39 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           ) {
             setLiveTelemetry(updated.telemetry)
           }
+          const anyWorking = updated.members.some((m) => m.state === 'working')
           if (
             (st.activeAgentSessionId === updated.id || st.streamingSessionId === updated.id) &&
             !updated.workflowStartedAt &&
             !(updated.liveWorkflowSteps && updated.liveWorkflowSteps.length > 0) &&
-            !updated.members.some((m) => m.state === 'working') &&
+            !anyWorking &&
             cardBusySessionIdRef.current !== updated.id &&
             (st.statusText.includes('交接下一环节') ||
               st.statusText.includes('等待总管处理') ||
               st.streamingSessionId === updated.id)
           ) {
+            resetPendingDeltas()
             clearStreamingState()
           }
           if (
             !st.agentHomeRightOpen &&
             st.activeAgentSessionId === updated.id &&
             !st.agentHomeRightAcknowledgedSessions[updated.id] &&
-            (updated.members.some((m) => m.state === 'working') || updated.boardMessages.length > 0)
+            (anyWorking || updated.boardMessages.length > 0)
           ) {
             setAgentHomeRightUnread(true)
           }
-          // Refresh projects shelf when new project cards arrive
+          // Debounce & gate full workspace disk scan: only refresh when project roots change or deliverables/workflow complete
           if (updated.projectRoots.length > 0) {
-            void window.inknexus.projects.scan().then(setProjects).catch(() => {})
+            const deliverableCount = updated.messages.reduce(
+              (acc, m) => acc + (m.projectCard ? 1 : 0) + (m.docxDeliverable ? 1 : 0),
+              0
+            )
+            const completedTasks = updated.tasks.filter((t) => t.status === 'completed').length
+            const scanSig = `${updated.projectRoots.join('|')}#${deliverableCount}#${anyWorking ? 'W' : 'I'}#${completedTasks}`
+            if (!anyWorking || deliverableCount > 0 || !lastProjectScanSig.startsWith(updated.projectRoots.join('|') + '#')) {
+              scheduleProjectScan(scanSig)
+            }
           }
         })
       : () => {}
@@ -814,6 +979,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         }
         setLiveTelemetry(ev.telemetry)
       } else if (ev.type === 'status') {
+        flushPendingDeltas()
         setStreamingState({
           streamingSessionId: ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId,
           statusText: ev.status,
@@ -823,6 +989,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           streamingMemberName: ev.memberName ?? st.streamingMemberName
         })
       } else if (ev.type === 'tool_call') {
+        flushPendingDeltas()
         const lower = (ev.toolName || '').toLowerCase()
         const mappedStatus = /websearch|web_search|search_web/.test(lower)
           ? '正在搜索相关资料…'
@@ -855,6 +1022,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           status: ev.isError ? 'error' : 'done'
         })
       } else if (ev.type === 'workflow_steps') {
+        flushPendingDeltas()
         setStreamingState({
           streamingSessionId: ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId,
           streamingWorkflowSteps: ev.steps,
@@ -866,25 +1034,58 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         })
       } else if (ev.type === 'thinking_delta') {
         const isSubMember = Boolean(ev.memberRole && ev.memberRole !== 'coordinator')
-        setStreamingState({
-          streamingSessionId: ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId,
-          ...(isSubMember ? {} : { streamingThinking: st.streamingThinking + ev.delta }),
-          streamingStartedAt: st.streamingStartedAt ?? Date.now(),
-          streamingStepStartedAt: st.streamingThinking ? st.streamingStepStartedAt ?? Date.now() : Date.now(),
-          statusText: isSubMember
-            ? `${ev.memberName || '成员'}正在推演思考…`
-            : st.statusText || '正在思考…'
-        })
+        const targetSessionId = ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId
+        if (isSubMember) {
+          const nextStatus = `${ev.memberName || '成员'}正在推演思考…`
+          if (
+            st.statusText === nextStatus &&
+            st.streamingSessionId === targetSessionId &&
+            st.streamingStartedAt !== null
+          ) {
+            return
+          }
+          setStreamingState({
+            streamingSessionId: targetSessionId,
+            streamingStartedAt: st.streamingStartedAt ?? Date.now(),
+            streamingStepStartedAt: st.streamingStepStartedAt ?? Date.now(),
+            statusText: nextStatus
+          })
+          return
+        }
+        pendingDelta.thinking += ev.delta
+        pendingDelta.sessionId = targetSessionId
+        pendingDelta.statusText = st.statusText || '正在思考…'
+        if (deltaFlushTimer === null) {
+          deltaFlushTimer = setTimeout(flushPendingDeltas, 60)
+        }
       } else if (ev.type === 'text_delta') {
         const isSubMember = Boolean(ev.memberRole && ev.memberRole !== 'coordinator')
-        setStreamingState({
-          streamingSessionId: ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId,
-          ...(isSubMember ? {} : { streamingText: st.streamingText + ev.delta }),
-          streamingStartedAt: st.streamingStartedAt ?? Date.now(),
-          streamingStepStartedAt: st.streamingText ? st.streamingStepStartedAt ?? Date.now() : Date.now(),
-          statusText: isSubMember ? `${ev.memberName || '成员'}正在撰写内容…` : '正在撰写回复…'
-        })
+        const targetSessionId = ev.swarmSessionId ?? st.streamingSessionId ?? st.activeAgentSessionId
+        if (isSubMember) {
+          const nextStatus = `${ev.memberName || '成员'}正在撰写内容…`
+          if (
+            st.statusText === nextStatus &&
+            st.streamingSessionId === targetSessionId &&
+            st.streamingStartedAt !== null
+          ) {
+            return
+          }
+          setStreamingState({
+            streamingSessionId: targetSessionId,
+            streamingStartedAt: st.streamingStartedAt ?? Date.now(),
+            streamingStepStartedAt: st.streamingStepStartedAt ?? Date.now(),
+            statusText: nextStatus
+          })
+          return
+        }
+        pendingDelta.text += ev.delta
+        pendingDelta.sessionId = targetSessionId
+        pendingDelta.statusText = '正在撰写回复…'
+        if (deltaFlushTimer === null) {
+          deltaFlushTimer = setTimeout(flushPendingDeltas, 60)
+        }
       } else if (ev.type === 'done' || ev.type === 'error') {
+        resetPendingDeltas()
         exactTelemetryRequestIdsRef.current.delete(ev.requestId)
         const isSubMember = Boolean(ev.memberRole && ev.memberRole !== 'coordinator')
         const isCardBusyForEvent = Boolean(
@@ -921,15 +1122,31 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
 
     return () => {
       cancelled = true
+      if (projectScanTimer !== null) clearTimeout(projectScanTimer)
+      resetPendingDeltas()
       unsubSwarm()
       unsubStream()
     }
-  }, [setAgentSessions, upsertAgentSession, setActiveAgentSessionId, setLiveTelemetry, setProjects, setStreamingState])
+  }, [setAgentSessions, upsertAgentSession, setActiveAgentSessionId, setLiveTelemetry, setProjects, setStreamingState, clearStreamingState, appendOrUpdateStreamingToolLog, setAgentHomeRightUnread])
 
-  // Auto-scroll chat feed when messages or streaming output updates
+  // Auto-scroll chat feed cleanly without stacking smooth animations during high-frequency streaming
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [activeSession?.messages.length, streamingText, sendingTurn])
+  }, [activeSession?.messages.length, sendingTurn])
+
+  useEffect(() => {
+    if (!streamingText) return
+    const container = chatTranscriptRef.current
+    if (!container) return
+    const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+    if (distanceToBottom > 200) return
+    const rafId = window.requestAnimationFrame(() => {
+      if (chatTranscriptRef.current) {
+        chatTranscriptRef.current.scrollTop = chatTranscriptRef.current.scrollHeight
+      }
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [streamingText])
 
   // Handle pending annotation handoff from focused Workbench or right-side embedded editor
   useEffect(() => {
@@ -1102,6 +1319,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         const targetRel = entryRelPath || proj.lastOpenedFile
         if (targetRel) {
           await openFileInEmbeddedEditor(proj.rootPath, targetRel)
+          const paneW = rightPaneRef.current?.getBoundingClientRect().width ?? 0
+          if ((paneW > 0 && paneW < 560) || window.innerWidth < 1320) {
+            setEditorAssetsOpen(false)
+          }
         }
         setRightCollapsed(false)
         setAgentHomeRightTab('editor')
@@ -2231,6 +2452,56 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   }
   const activePolicy = activeSession?.permission ?? DEFAULT_PERMISSION
   const messages = activeSession?.messages ?? []
+  const strippedAssistantTextByMsgId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const m of messages) {
+      if (m.role !== 'user') {
+        map.set(m.id, stripAgentMarkupPreservingMarkdown(m.content).trim())
+      }
+    }
+    return map
+  }, [messages])
+  const strippedStreamingText = useMemo(
+    () => (activeStreamingText ? stripAgentMarkupPreservingMarkdown(activeStreamingText) : ''),
+    [activeStreamingText]
+  )
+  const crewCallbacksRef = useRef({
+    sendToMember: handleSendToMember,
+    switchMemberModel: handleSwitchMemberModel,
+    interruptMember: handleInterruptMember,
+    resumePaused: () =>
+      void handleResumePausedWorkflow({
+        pausedId: activeSession?.pausedWorkflow?.id,
+        action: 'resume'
+      })
+  })
+  crewCallbacksRef.current = {
+    sendToMember: handleSendToMember,
+    switchMemberModel: handleSwitchMemberModel,
+    interruptMember: handleInterruptMember,
+    resumePaused: () =>
+      void handleResumePausedWorkflow({
+        pausedId: activeSession?.pausedWorkflow?.id,
+        action: 'resume'
+      })
+  }
+  const stableSendToMember = useCallback(
+    (memberId: string, message: string) => crewCallbacksRef.current.sendToMember(memberId, message),
+    []
+  )
+  const stableSwitchMemberModel = useCallback(
+    (memberId: string, selection: AgentSelection) =>
+      crewCallbacksRef.current.switchMemberModel(memberId, selection),
+    []
+  )
+  const stableInterruptMember = useCallback(
+    (memberId: string) => crewCallbacksRef.current.interruptMember(memberId),
+    []
+  )
+  const stableResumePausedWorkflow = useCallback(
+    () => crewCallbacksRef.current.resumePaused(),
+    []
+  )
   const isSpecLocked = messages.length > 0 || specLocked
   const styleOptions = useMemo(() => getWritingStyleOptionsForMode(mode), [mode])
   const activeSid = activeSession?.id ?? activeAgentSessionId ?? ''
@@ -2507,7 +2778,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                     {messages.map((msg, msgIndex) => {
                       const isUser = msg.role === 'user'
                       const isLastMessage = msgIndex === messages.length - 1
-                      const assistantText = isUser ? msg.content : stripAgentMarkupPreservingMarkdown(msg.content).trim()
+                      const assistantText = isUser ? msg.content : (strippedAssistantTextByMsgId.get(msg.id) ?? '')
                       const showEmptyFallback =
                         !isUser &&
                         !assistantText &&
@@ -2911,8 +3182,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                           }}
                           defaultExpanded
                         />
-                        {activeStreamingText ? (
-                          <ChatMarkdown content={stripAgentMarkupPreservingMarkdown(activeStreamingText)} />
+                        {strippedStreamingText ? (
+                          <ChatMarkdown content={strippedStreamingText} />
                         ) : null}
                       </div>
                     )}
@@ -3839,24 +4110,30 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
               minSize={26}
               maxSize={58}
             >
-              <aside className="flex h-full flex-col overflow-hidden border-l border-border bg-surface/85 backdrop-blur-md">
+              <aside
+                ref={rightPaneRef}
+                data-testid="agent-home-right-pane"
+                data-narrow={isRightNarrow ? 'true' : 'false'}
+                className="flex h-full min-w-0 flex-col overflow-hidden border-l border-border bg-surface/90"
+              >
                 {/* Right Pane Top Tabs + Inside Collapse Toggle */}
-                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/75 bg-surface-raised/85 px-3 py-2">
-                  <div className="grid flex-1 grid-cols-2 gap-1 rounded-xl border border-border bg-surface p-0.5 text-xs">
+                <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/75 bg-surface-raised/90 px-2.5 py-2">
+                  <div className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-xl border border-border bg-surface p-0.5 text-xs">
                     <button
                       type="button"
                       onClick={() => setAgentHomeRightTab('crew')}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
+                      title={t('home.tab.crew')}
+                      className={`inline-flex min-w-0 items-center justify-center gap-1 overflow-hidden whitespace-nowrap rounded-lg px-1.5 py-1.5 font-semibold transition ${
                         agentHomeRightTab === 'crew'
                           ? 'bg-accent text-on-accent shadow-xs'
                           : 'text-text-secondary hover:text-text-primary'
                       }`}
                     >
-                      <Users className="h-3.5 w-3.5" />
-                      <span>{t('home.tab.crew')}</span>
+                      <Users className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t('home.tab.crew')}</span>
                       {workingMembers.length > 0 && (
                         <span
-                          className={`rounded-full px-1.5 py-0.5 text-[0.75rem] ${
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[0.72rem] ${
                             agentHomeRightTab === 'crew'
                               ? 'bg-white/25 text-white'
                               : 'bg-accent-soft text-accent'
@@ -3869,17 +4146,18 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                     <button
                       type="button"
                       onClick={() => setAgentHomeRightTab('editor')}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
+                      title={activeProject ? `${t('home.tab.editor')} · ${activeProject.title}` : t('home.tab.editor')}
+                      className={`inline-flex min-w-0 items-center justify-center gap-1 overflow-hidden whitespace-nowrap rounded-lg px-1.5 py-1.5 font-semibold transition ${
                         agentHomeRightTab === 'editor'
                           ? 'bg-accent text-on-accent shadow-xs'
                           : 'text-text-secondary hover:text-text-primary'
                       }`}
                     >
-                      <BookOpen className="h-3.5 w-3.5" />
-                      <span>{t('home.tab.editor')}</span>
-                      {activeProject && (
+                      <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t('home.tab.editor')}</span>
+                      {activeProject && !isRightNarrow && (
                         <span
-                          className={`max-w-[78px] truncate rounded px-1 text-[0.75rem] ${
+                          className={`max-w-[78px] shrink-0 truncate rounded px-1 text-[0.72rem] ${
                             agentHomeRightTab === 'editor'
                               ? 'bg-white/20 text-white'
                               : 'bg-accent-soft text-accent'
@@ -3896,10 +4174,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                     aria-label="收起右侧面板"
                     title="收起侧栏"
                     onClick={() => setRightCollapsed(true)}
-                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl border border-border/80 bg-surface px-2 text-xs font-medium text-text-secondary transition hover:border-accent/50 hover:text-accent"
+                    className={`inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-border/80 bg-surface text-xs font-medium text-text-secondary transition hover:border-accent/50 hover:text-accent ${
+                      isRightNarrow ? 'w-8 px-0' : 'px-2'
+                    }`}
                   >
-                    <PanelRightClose className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">收起</span>
+                    <PanelRightClose className="h-3.5 w-3.5 shrink-0" />
+                    {!isRightNarrow && <span>收起</span>}
                   </button>
                 </div>
 
@@ -3908,15 +4188,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                   <div className="min-h-0 flex-1 overflow-hidden">
                     <CrewSwarmPanel
                       session={activeSession}
-                      onSendToMember={handleSendToMember}
-                      onSwitchMemberModel={handleSwitchMemberModel}
-                      onInterruptMember={handleInterruptMember}
-                      onResumePausedWorkflow={() =>
-                        void handleResumePausedWorkflow({
-                          pausedId: activeSession?.pausedWorkflow?.id,
-                          action: 'resume'
-                        })
-                      }
+                      onSendToMember={stableSendToMember}
+                      onSwitchMemberModel={stableSwitchMemberModel}
+                      onInterruptMember={stableInterruptMember}
+                      onResumePausedWorkflow={stableResumePausedWorkflow}
                     />
                   </div>
                 )}
@@ -3925,19 +4200,19 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                 {agentHomeRightTab === 'editor' && (
                   <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                     {/* Embedded Editor Action Strip */}
-                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/70 bg-surface px-3 py-1.5 text-xs">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/70 bg-surface px-2.5 py-1.5 text-xs">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <button
                           type="button"
                           title={editorAssetsOpen ? '收起资产目录' : '展开资产目录'}
                           onClick={() => setEditorAssetsOpen((v) => !v)}
-                          className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 font-medium transition ${
+                          className={`inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 font-medium transition ${
                             editorAssetsOpen
                               ? 'border-accent/45 bg-accent-soft/70 text-accent'
                               : 'border-border bg-surface-raised text-text-secondary hover:text-text-primary'
                           }`}
                         >
-                          <PanelLeft className="h-3.5 w-3.5" />
+                          <PanelLeft className="h-3.5 w-3.5 shrink-0" />
                           <span>目录</span>
                         </button>
 
@@ -3949,7 +4224,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                               void loadProjectIntoRightEditor(e.target.value)
                             }
                           }}
-                          className="h-7 max-w-[155px] rounded-lg border border-border bg-surface-raised px-2 text-xs font-medium text-text-primary outline-none focus:border-accent"
+                          className="h-7 min-w-[92px] max-w-[180px] flex-1 rounded-lg border border-border bg-surface-raised px-2 text-xs font-medium text-text-primary outline-none focus:border-accent"
                         >
                           <option value="">选择作品工程...</option>
                           {projects.map((p) => (
@@ -3960,16 +4235,17 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                         </select>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1">
                         <button
                           type="button"
                           disabled={!activeProject || activeFileUnresolvedAnns.length === 0}
+                          title="回传主控按批注修改"
                           onClick={handleHandoffEmbeddedAnnotations}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-accent/45 bg-accent-soft/75 px-2.5 text-xs font-semibold text-accent transition hover:bg-accent hover:text-on-accent disabled:opacity-45"
+                          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-accent/45 bg-accent-soft/75 px-2 text-xs font-semibold text-accent transition hover:bg-accent hover:text-on-accent disabled:opacity-45"
                         >
-                          <MessageSquareText className="h-3 w-3" />
+                          <MessageSquareText className="h-3 w-3 shrink-0" />
                           <span>
-                            回传主控按批注修改
+                            {isRightNarrow ? '批注修改' : '回传主控按批注修改'}
                             {activeFileUnresolvedAnns.length > 0
                               ? ` (${activeFileUnresolvedAnns.length})`
                               : ''}
@@ -3978,16 +4254,17 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                         {activeProject && (
                           <button
                             type="button"
+                            title="全屏打开工作台"
                             onClick={() =>
                               void openFullWorkbench(
                                 activeProject.rootPath,
                                 activeTabRelPath ?? undefined
                               )
                             }
-                            className="inline-flex h-7 items-center gap-1 rounded-lg bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2.5 text-xs font-semibold text-white shadow-xs hover:opacity-95"
+                            className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2 text-xs font-semibold text-white shadow-xs hover:opacity-95"
                           >
-                            <Maximize2 className="h-3 w-3" />
-                            <span>全屏打开工作台</span>
+                            <Maximize2 className="h-3 w-3 shrink-0" />
+                            <span>{isRightNarrow ? '全屏' : '全屏打开工作台'}</span>
                           </button>
                         )}
                       </div>
@@ -4019,6 +4296,92 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                             : t('home.editor.emptyIdle.desc')}
                         </p>
                       </div>
+                    ) : isRightOverlayAssets ? (
+                      <div
+                        data-testid="embedded-editor-overlay-layout"
+                        className="relative flex min-h-0 flex-1 overflow-hidden"
+                      >
+                        <div className="h-full min-w-0 flex-1 overflow-hidden">
+                          <OfficeEditor
+                            onSaveFile={handleEmbeddedSave}
+                            onToggleLock={handleEmbeddedToggleLock}
+                            agentEditingLock={embeddedAgentLock}
+                            onQuickAIAction={(actionLabel, selectedText) => {
+                              setDraft(
+                                `请针对作品《${activeProject.title}》的 \`${activeTabRelPath}\` 中以下选中段落执行「${actionLabel}」：\n\n“${selectedText}”`
+                              )
+                              toast.info('已将选中片段修订指令填入主控输入框')
+                            }}
+                            onCreateAnnotation={handleEmbeddedCreateAnnotation}
+                            onAcceptProposal={handleEmbeddedAcceptProposal}
+                            onRejectProposal={() => setPendingProposal(null)}
+                            onCreateOutlineFromWorld={(rel) =>
+                              setDraft(
+                                `请基于《${activeProject.title}》的世界观 \`${rel}\` 拟定故事大纲方案。`
+                              )
+                            }
+                            onCreateProseFromOutline={(rel) =>
+                              setDraft(
+                                `请基于《${activeProject.title}》的大纲 \`${rel}\` 撰写本章正文。`
+                              )
+                            }
+                            focusMode={false}
+                            onToggleFocusMode={() =>
+                              void openFullWorkbench(
+                                activeProject.rootPath,
+                                activeTabRelPath ?? undefined
+                              )
+                            }
+                          />
+                        </div>
+                        {editorAssetsOpen && (
+                          <>
+                            <div
+                              onClick={() => setEditorAssetsOpen(false)}
+                              className="absolute inset-0 z-20 bg-black/20"
+                            />
+                            <div
+                              data-testid="embedded-assets-drawer"
+                              className="absolute inset-y-0 left-0 z-30 w-[min(250px,84%)] border-r border-border bg-surface shadow-2xl"
+                            >
+                              <AssetCategoryPanel
+                                assets={assets}
+                                activeTabRelPath={activeTabRelPath}
+                                onOpenFile={async (rel, display) => {
+                                  await openFileInEmbeddedEditor(activeProject.rootPath, rel, display)
+                                  setEditorAssetsOpen(false)
+                                }}
+                                onCreateOutlineFromWorld={(worldRel) => {
+                                  setDraft(
+                                    `请基于《${activeProject.title}》的世界观文件 \`${worldRel || '设定'}\` 拟定核心故事大纲方案，待我确认后写入工程。`
+                                  )
+                                  setEditorAssetsOpen(false)
+                                  toast.info('已将大纲生成请求预填至主控对话框')
+                                }}
+                                onCreateProseFromOutline={(outlineRel) => {
+                                  setDraft(
+                                    `请基于《${activeProject.title}》的大纲文件 \`${outlineRel || '大纲'}\` 撰写本章正文，请先给出大纲对齐要点与方案确认。`
+                                  )
+                                  setEditorAssetsOpen(false)
+                                  toast.info('已将正文生成请求预填至主控对话框')
+                                }}
+                                onExportAssets={handleEmbeddedExportAssets}
+                                onOpenNewFileModal={() => {
+                                  setEditorAssetsOpen(false)
+                                  void openFullWorkbench(
+                                    activeProject.rootPath,
+                                    activeTabRelPath ?? undefined
+                                  )
+                                }}
+                                onOpenStoryBoard={() => {
+                                  setEditorAssetsOpen(false)
+                                  setStoryBoardOpen(true)
+                                }}
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
                     ) : (
                       <div className="flex min-h-0 flex-1 overflow-hidden">
                         <PanelGroup
@@ -4029,8 +4392,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                         >
                           {editorAssetsOpen && (
                             <>
-                              <Panel id="emb-assets" order={1} defaultSize={32} minSize={18} maxSize={52}>
-                                <div className="h-full border-r border-border">
+                              <Panel id="emb-assets" order={1} defaultSize={32} minSize={20} maxSize={50}>
+                                <div className="h-full min-w-0 border-r border-border">
                                   <AssetCategoryPanel
                                     assets={assets}
                                     activeTabRelPath={activeTabRelPath}
@@ -4070,7 +4433,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                             id="emb-office"
                             order={2}
                             defaultSize={editorAssetsOpen ? 68 : 100}
-                            minSize={42}
+                            minSize={46}
                           >
                             <div className="h-full min-w-0 overflow-hidden">
                               <OfficeEditor

@@ -10,7 +10,7 @@ interface StoryBoardModalProps {
 }
 
 export const StoryBoardModal: React.FC<StoryBoardModalProps> = ({ open, onClose }) => {
-  const { activeProject } = useStudioStore()
+  const activeProject = useStudioStore((s) => s.activeProject)
   const [charsText, setCharsText] = useState('')
   const [foreshadowText, setForeshadowText] = useState('')
 

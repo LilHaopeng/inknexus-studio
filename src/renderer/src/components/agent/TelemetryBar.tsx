@@ -18,13 +18,13 @@ function formatTokens(n: number): string {
   return `${Math.round(n)}`
 }
 
-export const TelemetryBar: React.FC<TelemetryBarProps> = ({
+export const TelemetryBar: React.FC<TelemetryBarProps> = React.memo(({
   telemetry,
   fallbackSelection,
   targetLabel = '总管',
   isWorking = false
 }) => {
-  const { localAgents } = useStudioStore()
+  const localAgents = useStudioStore((s) => s.localAgents)
   const rawModel = telemetry?.model || fallbackSelection?.model || ''
   const rawBackend = telemetry?.backendId || fallbackSelection?.backendId || ''
   const matchedLocal = localAgents.find((a) => a.id === rawBackend)
@@ -151,4 +151,5 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
       </div>
     </div>
   )
-}
+})
+TelemetryBar.displayName = 'TelemetryBar'

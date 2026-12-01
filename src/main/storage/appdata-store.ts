@@ -123,10 +123,10 @@ function safeReadJson<T>(filePath: string, fallback: T): T {
   }
 }
 
-function atomicWriteJson(filePath: string, data: unknown): void {
+function atomicWriteJson(filePath: string, data: unknown, compact = false): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
+  fs.writeFileSync(tmp, compact ? JSON.stringify(data) : JSON.stringify(data, null, 2), 'utf8')
   fs.renameSync(tmp, filePath)
 }
 
@@ -168,6 +168,9 @@ export function copyDirRecursiveSync(src: string, dest: string): void {
 export class AppDataStore {
   public readonly rootDir: string
   private readonly vault: SecretVault
+  private configCache: { mtimeMs: number; size: number; value: AppConfig } | null = null
+  private projectsIndexCache: { mtimeMs: number; size: number; value: ProjectSummary[] } | null = null
+  private ensuredDefaultRoots = new Set<string>()
 
   constructor(options?: { rootDir?: string; vault?: SecretVault }) {
     this.rootDir = options?.rootDir ?? path.join(process.env.APPDATA || process.cwd(), 'InkNexusStudio')
@@ -203,6 +206,16 @@ export class AppDataStore {
   }
 
   getConfig(): AppConfig {
+    try {
+      if (this.configCache && fs.existsSync(this.configPath)) {
+        const st = fs.statSync(this.configPath)
+        if (st.mtimeMs === this.configCache.mtimeMs && st.size === this.configCache.size) {
+          return { ...this.configCache.value }
+        }
+      }
+    } catch {
+      // Fall through to full read
+    }
     const saved = safeReadJson<Partial<AppConfig>>(this.configPath, {})
     const merged = { ...DEFAULT_CONFIG, ...saved }
     const fallbackRoot = resolveDefaultWorkspaceRoot()
@@ -210,8 +223,21 @@ export class AppDataStore {
       merged.workspaceRoot = fallbackRoot
       atomicWriteJson(this.configPath, merged)
     }
-    if (path.resolve(merged.workspaceRoot).toLowerCase() === path.resolve(fallbackRoot).toLowerCase()) {
+    const normalizedRoot = path.resolve(merged.workspaceRoot).toLowerCase()
+    if (
+      normalizedRoot === path.resolve(fallbackRoot).toLowerCase() &&
+      !this.ensuredDefaultRoots.has(normalizedRoot)
+    ) {
       ensureContentsStructure(merged.workspaceRoot)
+      this.ensuredDefaultRoots.add(normalizedRoot)
+    }
+    try {
+      if (fs.existsSync(this.configPath)) {
+        const st = fs.statSync(this.configPath)
+        this.configCache = { mtimeMs: st.mtimeMs, size: st.size, value: { ...merged } }
+      }
+    } catch {
+      this.configCache = null
     }
     return merged
   }
@@ -225,6 +251,12 @@ export class AppDataStore {
       ...(trimmedWs !== undefined ? { workspaceRoot: trimmedWs || prev.workspaceRoot } : {})
     }
     atomicWriteJson(this.configPath, next)
+    try {
+      const st = fs.statSync(this.configPath)
+      this.configCache = { mtimeMs: st.mtimeMs, size: st.size, value: { ...next } }
+    } catch {
+      this.configCache = null
+    }
     if (trimmedWs && next.workspaceRoot) {
       const dirRes = ensureContentsStructureSafe(next.workspaceRoot)
       if (!dirRes.ok) {
@@ -425,23 +457,80 @@ export class AppDataStore {
 
   // --- Project Index ---
   listIndexedProjects(): ProjectSummary[] {
-    return safeReadJson<ProjectSummary[]>(this.projectsIndexPath, [])
+    try {
+      if (this.projectsIndexCache && fs.existsSync(this.projectsIndexPath)) {
+        const st = fs.statSync(this.projectsIndexPath)
+        if (st.mtimeMs === this.projectsIndexCache.mtimeMs && st.size === this.projectsIndexCache.size) {
+          return this.projectsIndexCache.value.map((p) => ({ ...p }))
+        }
+      }
+    } catch {
+      // Fall through to disk read
+    }
+    const list = safeReadJson<ProjectSummary[]>(this.projectsIndexPath, [])
+    try {
+      if (fs.existsSync(this.projectsIndexPath)) {
+        const st = fs.statSync(this.projectsIndexPath)
+        this.projectsIndexCache = {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          value: list.map((p) => ({ ...p }))
+        }
+      } else {
+        this.projectsIndexCache = null
+      }
+    } catch {
+      this.projectsIndexCache = null
+    }
+    return list
+  }
+
+  private writeIndexedProjects(list: ProjectSummary[]): void {
+    atomicWriteJson(this.projectsIndexPath, list)
+    try {
+      const st = fs.statSync(this.projectsIndexPath)
+      this.projectsIndexCache = {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        value: list.map((p) => ({ ...p }))
+      }
+    } catch {
+      this.projectsIndexCache = null
+    }
   }
 
   upsertIndexedProject(summary: ProjectSummary): void {
+    this.upsertIndexedProjects([summary])
+  }
+
+  upsertIndexedProjects(summaries: ProjectSummary[]): void {
+    if (summaries.length === 0) return
     const list = this.listIndexedProjects()
-    const idx = list.findIndex((p) => p.id === summary.id || path.resolve(p.rootPath).toLowerCase() === path.resolve(summary.rootPath).toLowerCase())
-    if (idx >= 0) {
-      list[idx] = { ...list[idx], ...summary }
-    } else {
-      list.unshift(summary)
+    let changed = false
+    for (const summary of summaries) {
+      const targetRoot = path.resolve(summary.rootPath).toLowerCase()
+      const idx = list.findIndex(
+        (p) => p.id === summary.id || path.resolve(p.rootPath).toLowerCase() === targetRoot
+      )
+      if (idx >= 0) {
+        const merged = { ...list[idx], ...summary }
+        if (JSON.stringify(list[idx]) !== JSON.stringify(merged)) {
+          list[idx] = merged
+          changed = true
+        }
+      } else {
+        list.unshift(summary)
+        changed = true
+      }
     }
-    atomicWriteJson(this.projectsIndexPath, list)
+    if (changed) {
+      this.writeIndexedProjects(list)
+    }
   }
 
   removeIndexedProject(projectId: string): void {
     const list = this.listIndexedProjects().filter((p) => p.id !== projectId)
-    atomicWriteJson(this.projectsIndexPath, list)
+    this.writeIndexedProjects(list)
   }
 
   migrateProjectDir(oldRoot: string, newRoot: string): void {
@@ -458,7 +547,7 @@ export class AppDataStore {
     const next = this.listIndexedProjects().map((p) =>
       p.id === oldId ? { ...p, id: newId, rootPath: path.resolve(newRoot) } : p
     )
-    atomicWriteJson(this.projectsIndexPath, next)
+    this.writeIndexedProjects(next)
   }
 
   // --- Annotations ---
@@ -707,7 +796,7 @@ export class AppDataStore {
       ...session,
       updatedAt: session.updatedAt || Date.now()
     }
-    atomicWriteJson(this.agentSessionPath(next.id), next)
+    atomicWriteJson(this.agentSessionPath(next.id), next, true)
     return next
   }
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Check,
   ChevronLeft,
@@ -88,7 +89,7 @@ function formatShortTime(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-export const GlobalNav: React.FC = () => {
+export const GlobalNav: React.FC = React.memo(() => {
   const {
     page,
     setPage,
@@ -116,7 +117,36 @@ export const GlobalNav: React.FC = () => {
     setSkillsUpdatedNotice,
     clearUpdatableSkills,
     setSkillRegistry
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      page: s.page,
+      setPage: s.setPage,
+      swarmJobs: s.swarmJobs,
+      activeWorks: s.activeWorks,
+      activeProject: s.activeProject,
+      projects: s.projects,
+      appInfo: s.appInfo,
+      agentSessions: s.agentSessions,
+      activeAgentSessionId: s.activeAgentSessionId,
+      setActiveAgentSessionId: s.setActiveAgentSessionId,
+      upsertAgentSession: s.upsertAgentSession,
+      removeAgentSession: s.removeAgentSession,
+      reviewMode: s.reviewMode,
+      startupAppUpdate: s.startupAppUpdate,
+      startupUpdatableSkills: s.startupUpdatableSkills,
+      pendingAppUpdate: s.pendingAppUpdate,
+      setPendingAppUpdate: s.setPendingAppUpdate,
+      appUpdateDownloadStatus: s.appUpdateDownloadStatus,
+      appUpdateProgress: s.appUpdateProgress,
+      setAppUpdateDownloadState: s.setAppUpdateDownloadState,
+      updatingAllSkills: s.updatingAllSkills,
+      setUpdatingAllSkills: s.setUpdatingAllSkills,
+      skillsUpdatedNotice: s.skillsUpdatedNotice,
+      setSkillsUpdatedNotice: s.setSkillsUpdatedNotice,
+      clearUpdatableSkills: s.clearUpdatableSkills,
+      setSkillRegistry: s.setSkillRegistry
+    }))
+  )
 
   const [manualExpanded, setManualExpanded] = useState<boolean | null>(null)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -943,4 +973,5 @@ export const GlobalNav: React.FC = () => {
         )}
     </aside>
   )
-}
+})
+GlobalNav.displayName = 'GlobalNav'

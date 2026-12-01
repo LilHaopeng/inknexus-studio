@@ -7,6 +7,7 @@ import crypto from 'crypto'
 import type {
   AgentBackendInfo,
   AgentSelection,
+  AgentSessionRecord,
   AnnotationReply,
   AnnotationThread,
   AppConfig,
@@ -35,6 +36,7 @@ import type {
   WebSearchProviderId
 } from '@shared/types'
 import { stripAgentMarkupForDisplay } from '../shared/agent-markup-filter'
+import { StreamDeltaCoalescer } from '../shared/stream-coalescer'
 import { AppDataStore, resolveDefaultWorkspaceRoot, type SecretVault } from './storage/appdata-store'
 import { SkillLoader } from './orchestrator/skill-loader'
 import { PromptComposer } from './orchestrator/prompt-composer'
@@ -104,11 +106,61 @@ export class StudioRuntime {
   private cachedLocalAgents: AgentBackendInfo[] = []
   private activeChatControllers = new Map<string, AbortController>()
   private preSkillUpdateSessionIds = new Set<string>()
+  private readonly streamCoalescer: StreamDeltaCoalescer
+  private pendingSessionUpdates = new Map<string, AgentSessionRecord>()
+  private sessionUpdateTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  private sendChatStreamEvent(ev: StreamChunkEvent): void {
+    this.streamCoalescer.push(ev)
+  }
+
+  private sendSwarmSessionUpdated(session: AgentSessionRecord): void {
+    const win = this.getMainWindow()
+    if (!win || win.isDestroyed()) return
+    const needsImmediateFlush =
+      !session.members.some((m) => m.state === 'working') ||
+      session.pendingApproval?.status === 'pending' ||
+      session.pausedWorkflow?.status === 'paused'
+
+    const existingTimer = this.sessionUpdateTimers.get(session.id)
+    if (needsImmediateFlush) {
+      if (existingTimer) {
+        clearTimeout(existingTimer)
+        this.sessionUpdateTimers.delete(session.id)
+      }
+      this.pendingSessionUpdates.delete(session.id)
+      win.webContents.send('swarmBoard:session-updated', session)
+      return
+    }
+
+    this.pendingSessionUpdates.set(session.id, session)
+    if (!existingTimer) {
+      const timer = setTimeout(() => {
+        this.sessionUpdateTimers.delete(session.id)
+        const latest = this.pendingSessionUpdates.get(session.id)
+        this.pendingSessionUpdates.delete(session.id)
+        const targetWin = this.getMainWindow()
+        if (latest && targetWin && !targetWin.isDestroyed()) {
+          targetWin.webContents.send('swarmBoard:session-updated', latest)
+        }
+      }, 80)
+      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref()
+      }
+      this.sessionUpdateTimers.set(session.id, timer)
+    }
+  }
 
   constructor(
     private readonly getMainWindow: () => BrowserWindow | null,
     private readonly onConfirmClose?: (action: 'minimize-to-tray' | 'exit', remember: boolean) => void
   ) {
+    this.streamCoalescer = new StreamDeltaCoalescer((ev) => {
+      const win = this.getMainWindow()
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('chat:stream', ev)
+      }
+    }, 32)
     this.store = new AppDataStore({
       rootDir: path.join(app.getPath('appData'), 'InkNexusStudio'),
       vault: electronVault
@@ -231,11 +283,12 @@ export class StudioRuntime {
         const requestId = `dsh_${crypto.randomBytes(4).toString('hex')}`
         let capturedTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
         let exactTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
+        let lastEstimatedTelemetryEmitAt = 0
         const emitChunk = (ev: StreamChunkEvent) => {
           if (onEvent) {
             onEvent(ev)
           } else {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         }
         const forwardEvent = (ev: unknown) => {
@@ -291,7 +344,9 @@ export class StudioRuntime {
             }
             if (typed.type === 'text_delta' || typed.type === 'thinking_delta') {
               const snap = tracker.onDelta(typed.delta, typed.type === 'thinking_delta' ? 'thinking' : 'text')
-              if (!exactTelemetry) {
+              const now = Date.now()
+              if (!exactTelemetry && now - lastEstimatedTelemetryEmitAt >= 350) {
+                lastEstimatedTelemetryEmitAt = now
                 forwardEvent({ requestId, type: 'telemetry', telemetry: snap })
               }
               emitChunk(typed)
@@ -310,7 +365,7 @@ export class StudioRuntime {
         }
       },
       onSessionUpdated: (session) => {
-        this.getMainWindow()?.webContents.send('swarmBoard:session-updated', session)
+        this.sendSwarmSessionUpdated(session)
       }
     })
 
@@ -1169,7 +1224,7 @@ export class StudioRuntime {
       ) => {
         const controller = new AbortController()
         this.activeChatControllers.set(params.requestId, controller)
-        const emit = (ev: unknown) => this.getMainWindow()?.webContents.send('chat:stream', ev)
+        const emit = (ev: unknown) => this.sendChatStreamEvent(ev as StreamChunkEvent)
         const emitPipeline = (ev: unknown) => {
           if (params.runReviewPipeline && typeof ev === 'object' && ev !== null && (ev as { type?: string }).type === 'done') {
             return
@@ -1821,7 +1876,7 @@ export class StudioRuntime {
             }))
           },
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
         return result.session
@@ -1866,7 +1921,7 @@ export class StudioRuntime {
           imageAttachments: params.imageAttachments,
           skillPromptSnippet,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
         return result.session
@@ -1907,7 +1962,7 @@ export class StudioRuntime {
           messageId: params.messageId,
           skillPromptSnippet,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
         return result.session
@@ -1960,7 +2015,7 @@ export class StudioRuntime {
           })
           sess.updatedAt = Date.now()
           this.store.saveAgentSession(sess)
-          this.getMainWindow()?.webContents.send('swarmBoard:session-updated', sess)
+          this.sendSwarmSessionUpdated(sess)
           return sess
         }
 
@@ -1988,7 +2043,7 @@ export class StudioRuntime {
             stopAfterStage: params.stopAfterStage
           },
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
       }
@@ -2008,7 +2063,7 @@ export class StudioRuntime {
         this.insGroup.continueFromCheckpoint({
           ...params,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
     )
@@ -2027,7 +2082,7 @@ export class StudioRuntime {
         this.insGroup.resumeFromMonitorRecovery({
           ...params,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
     )
@@ -2046,7 +2101,7 @@ export class StudioRuntime {
         this.insGroup.resumePausedWorkflow({
           ...params,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
     )
@@ -2059,7 +2114,7 @@ export class StudioRuntime {
           memberId: params.memberId,
           message: params.message,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
         return res.session
@@ -2081,7 +2136,7 @@ export class StudioRuntime {
           ...params,
           trigger: 'manual',
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
         return res.session
@@ -2123,7 +2178,7 @@ export class StudioRuntime {
         this.insGroup.scheduleMemberTimer({
           ...params,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
     )
@@ -2208,7 +2263,7 @@ export class StudioRuntime {
           webSearchEnabled: params.webSearchEnabled,
           skillPromptSnippet,
           onStreamEvent: (ev) => {
-            this.getMainWindow()?.webContents.send('chat:stream', ev)
+            this.sendChatStreamEvent(ev)
           }
         })
       }
@@ -2216,6 +2271,12 @@ export class StudioRuntime {
   }
 
   async dispose(): Promise<void> {
+    this.streamCoalescer.dispose()
+    for (const timer of this.sessionUpdateTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.sessionUpdateTimers.clear()
+    this.pendingSessionUpdates.clear()
     this.insGroup.dispose()
     this.projectManager.stopWatching()
     await Promise.allSettled([this.dshSidecar.dispose(), this.cordisKernel.dispose()])

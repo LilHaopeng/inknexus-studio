@@ -58,13 +58,14 @@ export interface StreamTelemetryTracker {
  * Context window lookup re-exported from @shared/context-window.
  */
 
-/**
- * Honest CJK + Latin heuristic token estimator for streaming/CLI backends without native usage reports.
- */
-export function estimateCjkTokens(text: string): number {
-  if (!text) return 0
-  let cjkCount = 0
-  let nonCjkChars = 0
+function countTokenChars(text: string): {
+  cjk: number
+  nonCjk: number
+  hasNonWhitespace: boolean
+} {
+  let cjk = 0
+  let nonCjk = 0
+  let hasNonWhitespace = false
 
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i)
@@ -74,15 +75,25 @@ export function estimateCjkTokens(text: string): number {
       (code >= 0x3000 && code <= 0x303f) ||
       (code >= 0xff00 && code <= 0xffef)
     ) {
-      cjkCount++
+      cjk++
+      hasNonWhitespace = true
     } else if (code > 32) {
-      nonCjkChars++
+      nonCjk++
+      hasNonWhitespace = true
     }
   }
+  return { cjk, nonCjk, hasNonWhitespace }
+}
 
+/**
+ * Honest CJK + Latin heuristic token estimator for streaming/CLI backends without native usage reports.
+ */
+export function estimateCjkTokens(text: string): number {
+  if (!text) return 0
+  const { cjk, nonCjk, hasNonWhitespace } = countTokenChars(text)
   // CJK characters average ~0.75 tokens/char across modern BPE tokenizers; Latin/code ~0.28 tokens/char
-  const estimated = Math.ceil(cjkCount * 0.75 + nonCjkChars * 0.28)
-  return Math.max(estimated, text.trim().length > 0 ? 1 : 0)
+  const estimated = Math.ceil(cjk * 0.75 + nonCjk * 0.28)
+  return Math.max(estimated, hasNonWhitespace ? 1 : 0)
 }
 
 function readNumericField(obj: unknown, paths: string[][]): number {
@@ -271,20 +282,24 @@ export class TokenMeterService {
     const clock = params.now ?? (() => Date.now())
     const startedAt = clock()
     let firstTokenAt: number | null = null
-    let outputText = ''
-    let thinkingText = ''
+    // Incremental O(delta.length) counters avoid O(N^2) re-scanning of long reasoning/prose buffers
+    let outputCjk = 0
+    let outputNonCjk = 0
+    let hasNonWhitespaceOutput = false
     const promptTokensEstimate = estimateCjkTokens(params.promptText ?? '')
     const estimatedLabel = params.sourceLabel || '实时流式估算（CJK 启发式）'
 
     const buildEstimated = (): AgentTelemetrySnapshot => {
       const elapsedMs = firstTokenAt !== null ? Math.max(clock() - firstTokenAt, 50) : Math.max(clock() - startedAt, 50)
+      const outputTokensEstimate = hasNonWhitespaceOutput
+        ? Math.max(Math.ceil(outputCjk * 0.75 + outputNonCjk * 0.28), 1)
+        : 0
       return this.recordEstimatedUsage({
         backendId: params.backendId,
         model: params.model,
         contextWindowTokens: params.contextWindowTokens,
         promptTokensEstimate,
-        outputText,
-        thinkingText,
+        outputTokensEstimate,
         durationMs: elapsedMs,
         sessionId: params.sessionId,
         sourceLabel: estimatedLabel
@@ -294,12 +309,16 @@ export class TokenMeterService {
     let lastSnapshot = buildEstimated()
 
     return {
-      onDelta: (delta: string, kind: 'text' | 'thinking' = 'text') => {
+      onDelta: (delta: string, _kind: 'text' | 'thinking' = 'text') => {
         if (firstTokenAt === null && delta.length > 0) {
           firstTokenAt = clock()
         }
-        if (kind === 'thinking') thinkingText += delta
-        else outputText += delta
+        if (delta.length > 0) {
+          const counts = countTokenChars(delta)
+          outputCjk += counts.cjk
+          outputNonCjk += counts.nonCjk
+          if (counts.hasNonWhitespace) hasNonWhitespaceOutput = true
+        }
         lastSnapshot = buildEstimated()
         return lastSnapshot
       },

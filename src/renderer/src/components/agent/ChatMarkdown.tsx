@@ -6,7 +6,7 @@ interface ChatMarkdownProps {
   className?: string
 }
 
-export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({ content, className = '' }) => {
+export const ChatMarkdown: React.FC<ChatMarkdownProps> = React.memo(({ content, className = '' }) => {
   const html = useMemo(() => renderChatMarkdownHtml(content), [content])
 
   return (
@@ -16,4 +16,5 @@ export const ChatMarkdown: React.FC<ChatMarkdownProps> = ({ content, className =
       dangerouslySetInnerHTML={{ __html: html }}
     />
   )
-}
+})
+ChatMarkdown.displayName = 'ChatMarkdown'

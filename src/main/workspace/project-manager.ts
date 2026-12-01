@@ -75,8 +75,30 @@ export function detectProjectMode(projectRoot: string): CreationMode {
 
 export class ProjectManager {
   private watcher: FSWatcher | null = null
+  private watchDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private fileWordCountCache = new Map<string, { mtimeMs: number; size: number; count: number }>()
 
   constructor(private readonly store: AppDataStore) {}
+
+  private countFileChineseCharsCached(absPath: string, stat?: fs.Stats): number {
+    try {
+      const st = stat ?? fs.statSync(absPath)
+      const key = absPath.toLowerCase()
+      const cached = this.fileWordCountCache.get(key)
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached.count
+      }
+      const txt = fs.readFileSync(absPath, 'utf8')
+      const count = countChineseChars(txt)
+      if (this.fileWordCountCache.size >= 4000) {
+        this.fileWordCountCache.clear()
+      }
+      this.fileWordCountCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, count })
+      return count
+    } catch {
+      return 0
+    }
+  }
 
   assertInsideProject(projectRoot: string, targetPath: string): string {
     const resolvedRoot = path.resolve(projectRoot)
@@ -106,7 +128,7 @@ export class ProjectManager {
             (e.isFile() && ['00_脑洞与节拍.md', '00_季播总案与资产表.md', '00_故事DNA.md'].includes(e.name))
         )
       if (hasProjectMarker) {
-        found.push(this.buildSummary(dirPath, indexedMap.get(hashProjectId(dirPath)), workspaceRoot))
+        found.push(this.buildSummary(dirPath, indexedMap.get(hashProjectId(dirPath)), workspaceRoot, false))
         return
       }
       if (depth < 2) {
@@ -125,14 +147,22 @@ export class ProjectManager {
     for (const prev of indexedMap.values()) {
       const prevNorm = path.resolve(prev.rootPath).toLowerCase()
       if (!foundIds.has(prev.id) && prevNorm.startsWith(resolvedWorkspace + path.sep) && fs.existsSync(prev.rootPath)) {
-        found.push(this.buildSummary(prev.rootPath, prev, workspaceRoot))
+        found.push(this.buildSummary(prev.rootPath, prev, workspaceRoot, false))
       }
     }
+
+    // Persist index once in batch (and only if summaries actually changed)
+    this.store.upsertIndexedProjects(found)
 
     return found.sort((a, b) => b.lastModified - a.lastModified)
   }
 
-  buildSummary(projectRoot: string, prev?: ProjectSummary, workspaceRoot?: string): ProjectSummary {
+  buildSummary(
+    projectRoot: string,
+    prev?: ProjectSummary,
+    workspaceRoot?: string,
+    persistIndex = true
+  ): ProjectSummary {
     const mode = detectProjectMode(projectRoot)
     const effectiveRoot = workspaceRoot || this.store.getConfig().workspaceRoot
     const category = detectCategoryFromPath(effectiveRoot, projectRoot)
@@ -155,8 +185,7 @@ export class ProjectManager {
           if (rel.startsWith('正文/') || rel.startsWith('剧本/') || /第\d+[章节集]/.test(entry.name)) {
             if (!entry.name.includes('声口卡') && !entry.name.includes('写作状态')) {
               chapterCount++
-              const txt = fs.readFileSync(full, 'utf8')
-              wordCount += countChineseChars(txt)
+              wordCount += this.countFileChineseCharsCached(full, stat)
             }
           }
         }
@@ -180,7 +209,9 @@ export class ProjectManager {
       lastOpenedFile: prev?.lastOpenedFile,
       pinned: prev?.pinned
     }
-    this.store.upsertIndexedProject(summary)
+    if (persistIndex) {
+      this.store.upsertIndexedProject(summary)
+    }
     return summary
   }
 
@@ -212,12 +243,7 @@ export class ProjectManager {
             children: buildTree(absPath)
           })
         } else if (/\.(md|txt)$/i.test(entry.name)) {
-          let wc = 0
-          try {
-            wc = countChineseChars(fs.readFileSync(absPath, 'utf8'))
-          } catch {
-            wc = 0
-          }
+          const wc = this.countFileChineseCharsCached(absPath)
           nodes.push({
             id: relPath,
             name: entry.name,
@@ -398,11 +424,25 @@ export class ProjectManager {
       ignoreInitial: true
     })
     this.watcher.on('change', (changedAbs) => {
-      onChange(path.relative(projectRoot, changedAbs).replace(/\\/g, '/'))
+      const relPath = path.relative(projectRoot, changedAbs).replace(/\\/g, '/')
+      const existing = this.watchDebounceTimers.get(relPath)
+      if (existing) clearTimeout(existing)
+      const timer = setTimeout(() => {
+        this.watchDebounceTimers.delete(relPath)
+        onChange(relPath)
+      }, 250)
+      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref()
+      }
+      this.watchDebounceTimers.set(relPath, timer)
     })
   }
 
   stopWatching(): void {
+    for (const timer of this.watchDebounceTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.watchDebounceTimers.clear()
     if (this.watcher) {
       void this.watcher.close()
       this.watcher = null

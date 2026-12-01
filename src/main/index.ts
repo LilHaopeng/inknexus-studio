@@ -77,8 +77,8 @@ function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 1120,
-    minHeight: 680,
+    minWidth: 960,
+    minHeight: 620,
     frame: false,
     titleBarStyle: 'hidden',
     backgroundColor: initialBg,

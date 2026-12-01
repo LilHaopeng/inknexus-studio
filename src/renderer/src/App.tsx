@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Toaster, toast } from 'sonner'
 import type {
   AgentSessionRecord,
@@ -54,7 +55,38 @@ export const App: React.FC = () => {
     setAppUpdateDownloadState,
     activeWorks,
     agentSessions
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      page: s.page,
+      setPage: s.setPage,
+      config: s.config,
+      setConfig: s.setConfig,
+      projects: s.projects,
+      setProjects: s.setProjects,
+      setActiveProject: s.setActiveProject,
+      setAssets: s.setAssets,
+      setCanonLocks: s.setCanonLocks,
+      openOrFocusTab: s.openOrFocusTab,
+      setAnnotations: s.setAnnotations,
+      setContextSlices: s.setContextSlices,
+      setPreComposedPrompt: s.setPreComposedPrompt,
+      setChatMessages: s.setChatMessages,
+      setLocalAgents: s.setLocalAgents,
+      setApiConfigs: s.setApiConfigs,
+      setSwarmJobs: s.setSwarmJobs,
+      setPendingProposal: s.setPendingProposal,
+      setExternalChangedRelPath: s.setExternalChangedRelPath,
+      setReviewHistory: s.setReviewHistory,
+      setSkillRegistry: s.setSkillRegistry,
+      setAppInfo: s.setAppInfo,
+      setAgentsDiscovered: s.setAgentsDiscovered,
+      setStartupUpdateInfo: s.setStartupUpdateInfo,
+      setPendingAppUpdate: s.setPendingAppUpdate,
+      setAppUpdateDownloadState: s.setAppUpdateDownloadState,
+      activeWorks: s.activeWorks,
+      agentSessions: s.agentSessions
+    }))
+  )
 
   const [versionDrawerOpen, setVersionDrawerOpen] = useState(false)
   const [exportModalOpen, setExportModalOpen] = useState(false)
@@ -290,7 +322,18 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.dataset.uiScale = config?.uiScale ?? 'comfortable'
     document.documentElement.dataset.theme = resolvedTheme
-  }, [config?.uiScale, resolvedTheme])
+    document.documentElement.dataset.effects = config?.effectsMode ?? 'full'
+  }, [config?.uiScale, config?.effectsMode, resolvedTheme])
+
+  // Pause CSS animations when app window is hidden/minimized to tray to cut idle GPU overhead
+  useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.dataset.windowHidden = document.hidden ? 'true' : 'false'
+    }
+    syncVisibility()
+    document.addEventListener('visibilitychange', syncVisibility)
+    return () => document.removeEventListener('visibilitychange', syncVisibility)
+  }, [])
 
   // Expose smoke test hook for real Electron screenshot verification
   useEffect(() => {

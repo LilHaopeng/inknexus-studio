@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import type { AgentSelection, AgentTelemetrySnapshot } from '@shared/types'
 import { computeContextRingState } from '@shared/context-window'
 import { useStudioStore } from '../../store/useStudioStore'
@@ -20,11 +21,17 @@ function formatCompactTokens(n: number): string {
   return `${Math.round(n)}`
 }
 
-export const ContextRingIndicator: React.FC<ContextRingIndicatorProps> = ({
+export const ContextRingIndicator: React.FC<ContextRingIndicatorProps> = React.memo(({
   telemetry,
   selection
 }) => {
-  const { apiConfigs, localAgents, config } = useStudioStore()
+  const { apiConfigs, localAgents, config } = useStudioStore(
+    useShallow((s) => ({
+      apiConfigs: s.apiConfigs,
+      localAgents: s.localAgents,
+      config: s.config
+    }))
+  )
   const [hovered, setHovered] = useState(false)
 
   const configuredApi = useMemo(
@@ -143,4 +150,5 @@ export const ContextRingIndicator: React.FC<ContextRingIndicatorProps> = ({
       )}
     </div>
   )
-}
+})
+ContextRingIndicator.displayName = 'ContextRingIndicator'

@@ -83,7 +83,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   mode,
   onClose
 }) => {
-  const { activeProject } = useStudioStore()
+  const activeProject = useStudioStore((s) => s.activeProject)
   const visible = Boolean(isOpen ?? open)
   const targetRoot = projectRoot ?? project?.rootPath ?? activeProject?.rootPath ?? ''
   const targetTitle = projectTitle ?? project?.title ?? activeProject?.title ?? '未命名作品'

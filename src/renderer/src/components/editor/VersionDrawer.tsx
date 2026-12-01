@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { History, RotateCcw, X } from 'lucide-react'
 import type { SnapshotRecord } from '@shared/types'
 import { useStudioStore } from '../../store/useStudioStore'
@@ -11,7 +12,12 @@ interface VersionDrawerProps {
 }
 
 export const VersionDrawer: React.FC<VersionDrawerProps> = ({ open, onClose, onRestored }) => {
-  const { activeProject, activeTabRelPath } = useStudioStore()
+  const { activeProject, activeTabRelPath } = useStudioStore(
+    useShallow((s) => ({
+      activeProject: s.activeProject,
+      activeTabRelPath: s.activeTabRelPath
+    }))
+  )
   const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([])
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)

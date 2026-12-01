@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from 'lucide-react'
 import type { AgentSelection, ReasoningLevel } from '@shared/types'
 import {
@@ -42,14 +43,22 @@ interface BackendOption {
   families: ModelFamily[]
 }
 
-export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = ({
+export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = React.memo(({
   value,
   onChange,
   compact = false,
   hideBackend = false,
   onlyReady = true
 }) => {
-  const { localAgents, apiConfigs, config, setConfig, setPage } = useStudioStore()
+  const { localAgents, apiConfigs, config, setConfig, setPage } = useStudioStore(
+    useShallow((s) => ({
+      localAgents: s.localAgents,
+      apiConfigs: s.apiConfigs,
+      config: s.config,
+      setConfig: s.setConfig,
+      setPage: s.setPage
+    }))
+  )
   const [open, setOpen] = useState(false)
   const [subView, setSubView] = useState<'root' | 'models' | 'levels' | 'context'>('root')
   const [customCtxInput, setCustomCtxInput] = useState('')
@@ -241,7 +250,7 @@ export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = ({
     const btn = triggerRef.current
     if (!btn) return
     const rect = btn.getBoundingClientRect()
-    const cardWidth = 296
+    const cardWidth = Math.min(296, Math.max(220, window.innerWidth - 16))
     const estimatedHeight =
       subView === 'models' ? 320 : subView === 'context' ? 280 : subView === 'levels' ? 320 : 205
     const placeAbove = rect.top >= estimatedHeight + 16 || window.innerHeight - rect.bottom < estimatedHeight + 24
@@ -303,13 +312,13 @@ export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = ({
         data-testid="agent-selector-trigger"
         onClick={() => setOpen((v) => !v)}
         title={`当前引擎：${currentBackend.label} (${activeFamily?.baseId || value.model})`}
-        className={`inline-flex items-center gap-1.5 rounded-xl border border-border/85 bg-surface px-2.5 text-xs font-medium text-text-primary transition hover:border-accent/50 hover:bg-surface-raised ${
+        className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-xl border border-border/85 bg-surface px-2.5 text-xs font-medium text-text-primary transition hover:border-accent/50 hover:bg-surface-raised ${
           compact ? 'h-8' : 'h-9'
         }`}
       >
-        <span className="max-w-[175px] truncate">{displayModelName}</span>
+        <span className="min-w-0 max-w-[175px] truncate">{displayModelName}</span>
         <span
-          className="shrink-0 font-semibold"
+          className="shrink-0 whitespace-nowrap font-semibold"
           style={shownEffortColor ? { color: shownEffortColor } : { color: 'var(--text-muted)' }}
         >
           {REASONING_SHORT_LABELS[shownLevel]}
@@ -333,7 +342,7 @@ export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = ({
               left: coords.left,
               top: coords.top,
               transform: coords.placeAbove ? 'translateY(-100%)' : 'translateY(0)',
-              width: 296
+              width: Math.min(296, Math.max(220, window.innerWidth - 16))
             }}
             className="no-drag z-[85] rounded-2xl border border-border bg-surface-raised p-2 text-xs text-text-primary shadow-2xl"
           >
@@ -689,4 +698,5 @@ export const AgentSelectorBar: React.FC<AgentSelectorBarProps> = ({
         )}
     </>
   )
-}
+})
+AgentSelectorBar.displayName = 'AgentSelectorBar'

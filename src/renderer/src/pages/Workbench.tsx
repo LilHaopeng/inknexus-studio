@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
+import { useContainerWidth } from '../hooks/useContainerWidth'
 import {
   AlertCircle,
   AlertTriangle,
@@ -92,7 +94,42 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     setExternalChangedRelPath,
     setPendingAnnotationHandoff,
     setPage
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      activeProject: s.activeProject,
+      assets: s.assets,
+      setAssets: s.setAssets,
+      canonLocks: s.canonLocks,
+      setCanonLocks: s.setCanonLocks,
+      openTabs: s.openTabs,
+      activeTabRelPath: s.activeTabRelPath,
+      openOrFocusTab: s.openOrFocusTab,
+      updateTabContent: s.updateTabContent,
+      setAnnotations: s.setAnnotations,
+      annotations: s.annotations,
+      setPendingProposal: s.setPendingProposal,
+      setContextSlices: s.setContextSlices,
+      ensureRoleAgentSnapshot: s.ensureRoleAgentSnapshot,
+      setActiveWork: s.setActiveWork,
+      activeWorks: s.activeWorks,
+      agentSessions: s.agentSessions,
+      swarmJobs: s.swarmJobs,
+      reviewMode: s.reviewMode,
+      setReviewMode: s.setReviewMode,
+      lintReport: s.lintReport,
+      setLintReport: s.setLintReport,
+      reviewHistory: s.reviewHistory,
+      setReviewHistory: s.setReviewHistory,
+      externalChangedRelPath: s.externalChangedRelPath,
+      setExternalChangedRelPath: s.setExternalChangedRelPath,
+      setPendingAnnotationHandoff: s.setPendingAnnotationHandoff,
+      setPage: s.setPage
+    }))
+  )
+
+  const wbRightRef = useRef<HTMLElement>(null)
+  const wbRightWidth = useContainerWidth(wbRightRef)
+  const isWbRightNarrow = wbRightWidth > 0 && wbRightWidth < 310
 
   const [focusMode, setFocusMode] = useState(false)
   const [rightTab, setRightTab] = useState<'annotations' | 'review'>('annotations')
@@ -830,32 +867,35 @@ export const Workbench: React.FC<WorkbenchProps> = ({
             <>
               <PanelResizeHandle className="w-1.5 cursor-col-resize bg-transparent transition hover:bg-accent/35" />
               <Panel id="wb-right" order={3} defaultSize={28} minSize={22} maxSize={40}>
-                <aside className="flex h-full flex-col border-l border-border bg-surface/85 backdrop-blur-md">
-                  <div className="shrink-0 border-b border-border px-3.5 pt-3 pb-2">
-                    <div className="mb-2 flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent-soft text-accent">
+                <aside
+                  ref={wbRightRef}
+                  className="flex h-full min-w-0 flex-col overflow-hidden border-l border-border bg-surface/90"
+                >
+                  <div className="shrink-0 border-b border-border px-3 pt-2.5 pb-2">
+                    <div className="mb-2 flex min-w-0 items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
                           <ShieldCheck className="h-3.5 w-3.5" />
                         </span>
-                        <span className="text-xs font-semibold text-text-primary">
+                        <span className="min-w-0 truncate text-xs font-semibold text-text-primary">
                           正文标记 · 批注 · 体检修订
                         </span>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-surface-raised p-1 text-xs">
+                    <div className="grid min-w-0 grid-cols-2 gap-1 rounded-xl border border-border bg-surface-raised p-1 text-xs">
                       <button
                         type="button"
                         onClick={() => setRightTab('annotations')}
-                        className={`rounded-lg py-1 font-medium transition ${
+                        className={`inline-flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 font-medium transition ${
                           rightTab === 'annotations'
                             ? 'bg-accent-soft text-accent'
                             : 'text-text-secondary hover:text-text-primary'
                         }`}
                       >
-                        划词批注
+                        <span className="truncate">划词批注</span>
                         {unresolvedAnns.length > 0 && (
-                          <span className="ml-1 rounded-full bg-accent px-1.5 text-[0.75rem] text-on-accent">
+                          <span className="shrink-0 rounded-full bg-accent px-1.5 text-[0.7rem] text-on-accent">
                             {unresolvedAnns.length}
                           </span>
                         )}
@@ -863,15 +903,15 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                       <button
                         type="button"
                         onClick={() => setRightTab('review')}
-                        className={`rounded-lg py-1 font-medium transition ${
+                        className={`inline-flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 font-medium transition ${
                           rightTab === 'review'
                             ? 'bg-accent-soft text-accent'
                             : 'text-text-secondary hover:text-text-primary'
                         }`}
                       >
-                        体检与审查
+                        <span className="truncate">体检与审查</span>
                         {reviewHistory.length > 0 && (
-                          <span className="ml-1 text-[0.75rem] opacity-75">
+                          <span className="shrink-0 text-[0.7rem] opacity-75">
                             ({reviewHistory.length})
                           </span>
                         )}
@@ -930,15 +970,15 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                       </div>
 
                       {/* Filter Header */}
-                      <div className="mb-2 flex shrink-0 items-center justify-between text-xs">
-                        <span className="font-semibold text-text-secondary">
+                      <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1 text-xs">
+                        <span className="whitespace-nowrap font-semibold text-text-secondary">
                           本章批注（{fileAnnotations.length}）
                         </span>
-                        <div className="inline-flex rounded-lg border border-border bg-surface-raised p-0.5 text-[0.75rem]">
+                        <div className="inline-flex shrink-0 rounded-lg border border-border bg-surface-raised p-0.5 text-[0.72rem]">
                           <button
                             type="button"
                             onClick={() => setAnnFilter('all')}
-                            className={`rounded px-2 py-0.5 ${
+                            className={`whitespace-nowrap rounded px-2 py-0.5 ${
                               annFilter === 'all'
                                 ? 'bg-accent text-on-accent'
                                 : 'text-text-secondary'
@@ -949,7 +989,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                           <button
                             type="button"
                             onClick={() => setAnnFilter('open')}
-                            className={`rounded px-2 py-0.5 ${
+                            className={`whitespace-nowrap rounded px-2 py-0.5 ${
                               annFilter === 'open'
                                 ? 'bg-accent text-on-accent'
                                 : 'text-text-secondary'
@@ -1106,8 +1146,15 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                               <button
                                 key={m}
                                 type="button"
+                                title={
+                                  m === 'self'
+                                    ? '自审'
+                                    : m === 'single'
+                                      ? '单独审查'
+                                      : '高级审查'
+                                }
                                 onClick={() => setReviewMode(m, true)}
-                                className={`rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                                className={`min-w-0 truncate whitespace-nowrap rounded-lg border px-1.5 py-1 text-[0.72rem] font-medium transition ${
                                   reviewMode === m
                                     ? 'border-accent bg-accent text-on-accent'
                                     : 'border-border bg-surface text-text-primary hover:border-accent/40'
@@ -1116,13 +1163,13 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                                 {m === 'self'
                                   ? '自审'
                                   : m === 'single'
-                                    ? '单独审查'
-                                    : '高级审查'}
+                                    ? isWbRightNarrow ? '单审' : '单独审查'
+                                    : isWbRightNarrow ? '高审' : '高级审查'}
                               </button>
                             ))}
                           </div>
                           {reviewMode === 'advanced' && (
-                            <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-[0.75rem] text-amber-700 dark:text-amber-300">
+                            <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-[0.72rem] text-amber-700 dark:text-amber-300">
                               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                               <span>高级审查会消耗较多 Token 额度</span>
                             </div>
@@ -1130,33 +1177,33 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                         </div>
 
                         {/* Lint & Review Action Buttons */}
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
                             disabled={reviewBusy || !activeTabRelPath}
                             onClick={() => void handleRunLint()}
-                            className="inline-flex items-center justify-center gap-1 rounded-xl border border-border bg-surface-raised px-2 py-1.5 text-xs font-medium text-text-primary hover:border-accent hover:text-accent disabled:opacity-45"
+                            className="inline-flex min-w-[78px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl border border-border bg-surface-raised px-2 py-1.5 text-xs font-medium text-text-primary hover:border-accent hover:text-accent disabled:opacity-45"
                           >
-                            <Play className="h-3 w-3" />
-                            快速体检
+                            <Play className="h-3 w-3 shrink-0" />
+                            <span>快速体检</span>
                           </button>
                           <button
                             type="button"
                             disabled={reviewBusy || !activeTabRelPath}
                             onClick={() => void handleRunChapterReview()}
-                            className="inline-flex items-center justify-center gap-1 rounded-xl bg-accent-soft px-2 py-1.5 text-xs font-semibold text-accent hover:bg-accent hover:text-on-accent disabled:opacity-45"
+                            className="inline-flex min-w-[78px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-accent-soft px-2 py-1.5 text-xs font-semibold text-accent hover:bg-accent hover:text-on-accent disabled:opacity-45"
                           >
-                            <BookCheck className="h-3.5 w-3.5" />
-                            审查本章
+                            <BookCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>审查本章</span>
                           </button>
                           <button
                             type="button"
                             disabled={reviewBusy}
                             onClick={() => setFullBookModalOpen(true)}
-                            className="inline-flex items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2 py-1.5 text-xs font-semibold text-white shadow-xs disabled:opacity-45"
+                            className="inline-flex min-w-[78px] flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2 py-1.5 text-xs font-semibold text-white shadow-xs disabled:opacity-45"
                           >
-                            <RefreshCw className={`h-3 w-3 ${reviewBusy ? 'animate-spin' : ''}`} />
-                            全文审查
+                            <RefreshCw className={`h-3 w-3 shrink-0 ${reviewBusy ? 'animate-spin' : ''}`} />
+                            <span>全文审查</span>
                           </button>
                         </div>
                       </div>

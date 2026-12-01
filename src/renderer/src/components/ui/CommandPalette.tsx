@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { BookOpen, Home, Moon, Search, Settings, Workflow, X } from 'lucide-react'
 import { useStudioStore } from '../../store/useStudioStore'
 
@@ -9,7 +10,14 @@ interface CommandPaletteProps {
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, onOpenProject }) => {
-  const { projects, setPage, config, setConfig } = useStudioStore()
+  const { projects, setPage, config, setConfig } = useStudioStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      setPage: s.setPage,
+      config: s.config,
+      setConfig: s.setConfig
+    }))
+  )
   const [query, setQuery] = useState('')
 
   useEffect(() => {

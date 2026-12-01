@@ -107,7 +107,7 @@ function renderStepIcon(status: WorkflowStepRecord['status']) {
   }
 }
 
-export const ChatProcessPanel: React.FC<ChatProcessPanelProps> = ({
+export const ChatProcessPanel: React.FC<ChatProcessPanelProps> = React.memo(({
   mode,
   steps,
   startedAt,
@@ -134,6 +134,7 @@ export const ChatProcessPanel: React.FC<ChatProcessPanelProps> = ({
     if (!isLive) return
     setNow(Date.now())
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
       setNow(Date.now())
     }, 1000)
     return () => clearInterval(timer)
@@ -420,4 +421,5 @@ export const ChatProcessPanel: React.FC<ChatProcessPanelProps> = ({
       )}
     </div>
   )
-}
+})
+ChatProcessPanel.displayName = 'ChatProcessPanel'

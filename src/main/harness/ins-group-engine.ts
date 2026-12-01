@@ -678,6 +678,9 @@ export class InsGroupEngine {
       ...msg
     }
     session.boardMessages.push(record)
+    if (session.boardMessages.length > 300) {
+      session.boardMessages.splice(0, session.boardMessages.length - 300)
+    }
     return record
   }
 

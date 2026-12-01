@@ -216,7 +216,7 @@ const PixelCharacterSprite: React.FC<PixelCharacterSpriteProps> = ({
   )
 }
 
-export const CreationRoomSvg: React.FC<CreationRoomSvgProps> = ({
+export const CreationRoomSvg: React.FC<CreationRoomSvgProps> = React.memo(({
   sessionId,
   members,
   boardMessages,
@@ -242,10 +242,11 @@ export const CreationRoomSvg: React.FC<CreationRoomSvgProps> = ({
 
   const isDark = themeSetting === 'aurora-dark' || (themeSetting === 'system' && systemDark)
 
-  // Rotate idle slacking action every 11s
+  // Rotate idle slacking action every 11s (skip while window is hidden)
   const [slackingTick, setSlackingTick] = useState(0)
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
       setSlackingTick((n) => (n + 1) % SLACKING_ACTIONS.length)
     }, 11000)
     return () => window.clearInterval(timer)
@@ -897,4 +898,5 @@ export const CreationRoomSvg: React.FC<CreationRoomSvgProps> = ({
       </svg>
     </div>
   )
-}
+})
+CreationRoomSvg.displayName = 'CreationRoomSvg'

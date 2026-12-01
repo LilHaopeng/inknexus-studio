@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useShallow } from 'zustand/react/shallow'
 import { toast } from 'sonner'
 import {
   Check,
@@ -73,7 +74,19 @@ export const ConnectionOnboardingModal: React.FC<ConnectionOnboardingModalProps>
     setApiConfigs,
     agentSelection,
     setAgentSelection
-  } = useStudioStore()
+  } = useStudioStore(
+    useShallow((s) => ({
+      config: s.config,
+      setConfig: s.setConfig,
+      setProjects: s.setProjects,
+      localAgents: s.localAgents,
+      setLocalAgents: s.setLocalAgents,
+      apiConfigs: s.apiConfigs,
+      setApiConfigs: s.setApiConfigs,
+      agentSelection: s.agentSelection,
+      setAgentSelection: s.setAgentSelection
+    }))
+  )
 
   const [step, setStep] = useState<1 | 2>(1)
   const [tab, setTab] = useState<'cli' | 'api'>('cli')

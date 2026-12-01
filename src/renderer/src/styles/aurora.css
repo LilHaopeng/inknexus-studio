@@ -853,3 +853,21 @@ html[data-ui-scale="relaxed"] {
   animation: none !important;
   transition: none !important;
 }
+
+/* Pause decorative GPU/CSS animations while the window is hidden or minimized to tray */
+[data-window-hidden="true"] .pixel-walk-bob,
+[data-window-hidden="true"] .pixel-type-a,
+[data-window-hidden="true"] .pixel-type-b,
+[data-window-hidden="true"] .pixel-steam,
+[data-window-hidden="true"] .pixel-zzz,
+[data-window-hidden="true"] .pixel-cat-tail,
+[data-window-hidden="true"] .pixel-cat-tail-alert,
+[data-window-hidden="true"] .pixel-cat-blink,
+[data-window-hidden="true"] .pixel-alert-bounce,
+[data-window-hidden="true"] .pixel-cloud,
+[data-window-hidden="true"] .pixel-star,
+[data-window-hidden="true"] .pixel-screen-pulse,
+[data-window-hidden="true"] .active-work-card,
+[data-window-hidden="true"] .codex-shimmer-text {
+  animation-play-state: paused !important;
+}
