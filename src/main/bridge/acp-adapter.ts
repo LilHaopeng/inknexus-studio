@@ -1,6 +1,8 @@
 import { spawn } from 'child_process'
 import { Writable, Readable } from 'stream'
 import * as acp from '@agentclientprotocol/sdk'
+import { StreamingThinkingTagParser } from '@shared/agent-markup-filter'
+import { killProcessTree } from './cli-adapters'
 import type { AgentExecutionRequest, AgentExecutionResult } from './types'
 
 export class AcpBridgeRunner {
@@ -23,16 +25,25 @@ export class AcpBridgeRunner {
         })
 
     const onAbort = () => {
-      try {
-        child.kill()
-      } catch {
-        // ignore
-      }
+      killProcessTree(child)
     }
     req.signal?.addEventListener('abort', onAbort, { once: true })
 
     let fullText = ''
     let thinkingText = ''
+    const thinkSplitter = new StreamingThinkingTagParser()
+    const routeParsedChunks = (chunks: ReturnType<StreamingThinkingTagParser['push']>) => {
+      for (const chunk of chunks) {
+        if (!chunk.delta) continue
+        if (chunk.kind === 'thinking') {
+          thinkingText += chunk.delta
+          req.onEvent({ requestId: req.requestId, type: 'thinking_delta', delta: chunk.delta })
+        } else {
+          fullText += chunk.delta
+          req.onEvent({ requestId: req.requestId, type: 'text_delta', delta: chunk.delta })
+        }
+      }
+    }
 
     try {
       const input = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>
@@ -53,8 +64,7 @@ export class AcpBridgeRunner {
           if (update.sessionUpdate === 'agent_message_chunk') {
             const content = update.content as { type?: string; text?: string } | undefined
             if (content?.text) {
-              fullText += content.text
-              req.onEvent({ requestId: req.requestId, type: 'text_delta', delta: content.text })
+              routeParsedChunks(thinkSplitter.push(content.text))
             }
           } else if (update.sessionUpdate === 'agent_thought_chunk') {
             const content = update.content as { type?: string; text?: string } | undefined
@@ -92,15 +102,12 @@ export class AcpBridgeRunner {
         prompt: [{ type: 'text', text: combinedPrompt }]
       })
 
+      routeParsedChunks(thinkSplitter.flush())
       req.onEvent({ requestId: req.requestId, type: 'done', fullText, thinkingText })
       return { fullText, thinkingText, sessionId: session.sessionId }
     } finally {
       req.signal?.removeEventListener('abort', onAbort)
-      try {
-        child.kill()
-      } catch {
-        // ignore
-      }
+      killProcessTree(child)
     }
   }
 }

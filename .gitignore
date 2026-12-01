@@ -9,3 +9,4 @@ Thumbs.db
 *.env.local
 scratch/
 *.tsbuildinfo
+/skills/

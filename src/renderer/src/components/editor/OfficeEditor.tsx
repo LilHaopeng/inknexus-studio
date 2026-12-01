@@ -59,6 +59,7 @@ interface OfficeEditorProps {
   onOpenAudition?: () => void
   onCreateOutlineFromWorld?: (worldRelPath: string) => void
   onCreateProseFromOutline?: (outlineRelPath: string) => void
+  agentEditingLock?: { locked: boolean; reason: string; actorName?: string }
   focusMode: boolean
   onToggleFocusMode: () => void
 }
@@ -75,6 +76,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
   onOpenAudition,
   onCreateOutlineFromWorld,
   onCreateProseFromOutline,
+  agentEditingLock,
   focusMode,
   onToggleFocusMode
 }) => {
@@ -92,6 +94,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
   } = useStudioStore()
 
   const activeTab = openTabs.find((t) => t.relPath === activeTabRelPath)
+  const effectiveLocked = Boolean(activeTab?.locked || agentEditingLock?.locked)
   const [viewMode, setViewMode] = useState<EditorViewMode>('book')
   const [cleanDisplay, setCleanDisplay] = useState(true)
   const [showGoalPopover, setShowGoalPopover] = useState(false)
@@ -129,11 +132,11 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
       Placeholder.configure({ placeholder: '在此开始撰写正文，或从右侧 AI 共创面板发送预埋指令...' }),
       CommentMark
     ],
-    editable: !(activeTab?.locked ?? false),
+    editable: !effectiveLocked,
     content: activeTab ? (marked.parse(splitInitial.cleanBody || '', { async: false }) as string) : '',
     onUpdate: ({ editor: ed }) => {
       const rel = activeTabRelRef.current
-      if (isSyncingRef.current || !rel || viewMode === 'source' || viewMode === 'cards') return
+      if (isSyncingRef.current || effectiveLocked || !rel || viewMode === 'source' || viewMode === 'cards') return
       const mdBody = turndown.turndown(ed.getHTML())
       const fullMd = cleanDisplayRef.current
         ? mergeHiddenAgentMetadata(hiddenHeaderRef.current, mdBody)
@@ -165,7 +168,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
   // Sync active tab content into Tiptap ONLY when switching tab, toggling clean mode, or applying external/saved update without stealing focus during auto-save
   useEffect(() => {
     if (!editor || !activeTab) return
-    const tabKey = `${activeTabRelPath ?? ''}::${cleanDisplay ? '1' : '0'}::${activeTab.locked ? 'L' : 'U'}`
+    const tabKey = `${activeTabRelPath ?? ''}::${cleanDisplay ? '1' : '0'}::${effectiveLocked ? 'L' : 'U'}`
     const keyChanged = lastLoadedKeyRef.current !== tabKey
     lastLoadedKeyRef.current = tabKey
 
@@ -175,8 +178,8 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
 
     isSyncingRef.current = true
     try {
-      if (editor.isEditable !== !activeTab.locked) {
-        editor.setEditable(!activeTab.locked)
+      if (editor.isEditable !== !effectiveLocked) {
+        editor.setEditable(!effectiveLocked)
       }
       const { cleanBody } = cleanDisplay
         ? splitHiddenAgentMetadata(activeTab.content || '')
@@ -189,7 +192,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
     } finally {
       isSyncingRef.current = false
     }
-  }, [editor, activeTabRelPath, activeTab?.locked, activeTab?.savedContent, cleanDisplay])
+  }, [editor, activeTabRelPath, effectiveLocked, activeTab?.savedContent, cleanDisplay])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -478,7 +481,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
                   data-testid="editor-action-from-world"
                   title="基于当前世界观创建大纲（与左侧栏右键一致）"
                   onClick={() => onCreateOutlineFromWorld(rel)}
-                  className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/80 px-2.5 text-[11px] font-semibold text-accent transition hover:bg-accent hover:text-on-accent"
+                  className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/80 px-2.5 text-xs font-semibold text-accent transition hover:bg-accent hover:text-on-accent"
                 >
                   <Sparkles className="h-3 w-3 shrink-0" />
                   <span>生成大纲</span>
@@ -492,7 +495,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
                   data-testid="editor-action-from-outline"
                   title="基于当前大纲创建正文章节（与左侧栏右键一致）"
                   onClick={() => onCreateProseFromOutline(rel)}
-                  className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/80 px-2.5 text-[11px] font-semibold text-accent transition hover:bg-accent hover:text-on-accent"
+                  className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/80 px-2.5 text-xs font-semibold text-accent transition hover:bg-accent hover:text-on-accent"
                 >
                   <Sparkles className="h-3 w-3 shrink-0" />
                   <span>生成正文</span>
@@ -502,7 +505,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
             return null
           })()}
 
-          <div className="flex shrink-0 items-center rounded-lg border border-border bg-surface p-0.5 text-[11px]">
+          <div className="flex shrink-0 items-center rounded-lg border border-border bg-surface p-0.5 text-xs">
             {[
               { id: 'book' as const, label: '书籍', icon: BookOpen },
               { id: 'mobile' as const, label: '手机', icon: Smartphone },
@@ -530,7 +533,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
             type="button"
             title={cleanDisplay ? '已自动隐藏 L0/L1/Status 等 Agent 工程标记（点击显示）' : '当前显示全部原始标记（点击隐藏）'}
             onClick={() => setCleanDisplay((v) => !v)}
-            className={`inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md px-2 py-1 text-[11px] border ${
+            className={`inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md px-2 py-1 text-xs border ${
               cleanDisplay ? 'border-accent/40 bg-accent-soft/60 text-accent' : 'border-border text-text-secondary'
             }`}
           >
@@ -543,7 +546,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
               type="button"
               title="同题双模型试写分屏对比"
               onClick={onOpenAudition}
-              className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-text-secondary hover:border-accent hover:text-accent"
+              className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-text-secondary hover:border-accent hover:text-accent"
             >
               <SplitSquareHorizontal className="h-3 w-3 shrink-0" />
               <span className="hidden xl:inline">试写对比</span>
@@ -559,7 +562,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
               })
               setConfig(updated)
             }}
-            className={`inline-flex h-7 shrink-0 whitespace-nowrap items-center rounded-md px-2 py-1 text-[11px] border ${
+            className={`inline-flex h-7 shrink-0 whitespace-nowrap items-center rounded-md px-2 py-1 text-xs border ${
               isManuscript ? 'border-amber-500/50 bg-amber-500/10 text-amber-700' : 'border-border text-text-secondary'
             }`}
           >
@@ -568,9 +571,10 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
 
           <button
             type="button"
-            title="保存当前文档 (Ctrl+S)"
+            disabled={effectiveLocked}
+            title={agentEditingLock?.locked ? agentEditingLock.reason : '保存当前文档 (Ctrl+S)'}
             onClick={() => void onSaveFile()}
-            className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-hover"
+            className="inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-45"
           >
             <Save className="h-3.5 w-3.5 shrink-0" />
             <span>保存</span>
@@ -605,6 +609,20 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
         </div>
       )}
 
+      {/* Agent Active Editing Foolproof Banner */}
+      {agentEditingLock?.locked && (
+        <div
+          data-testid="agent-editing-lock-banner"
+          className="flex items-center justify-between border-b border-accent/35 bg-accent-soft/80 px-4 py-1.5 text-xs font-medium text-accent"
+        >
+          <span className="flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>{agentEditingLock.reason}</span>
+          </span>
+          <span className="shrink-0 text-[0.75rem] opacity-85">只读防误触保护中</span>
+        </div>
+      )}
+
       {/* Canon Lock Banner */}
       {activeTab.locked && (
         <div className="flex items-center justify-between border-b border-warning/30 bg-warning-soft px-4 py-1.5 text-xs text-warning">
@@ -629,15 +647,15 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
         {viewMode === 'cards' ? (
           <StructuredCardView
             markdown={activeTab.content}
-            locked={activeTab.locked}
+            locked={effectiveLocked}
             onChangeMarkdown={(next) => updateTabContent(activeTab.relPath, next)}
           />
         ) : viewMode === 'source' ? (
           <textarea
-            disabled={activeTab.locked}
+            disabled={effectiveLocked}
             value={activeTab.content}
             onChange={(e) => updateTabContent(activeTab.relPath, e.target.value)}
-            className="mx-auto block h-full min-h-[600px] w-full max-w-[820px] resize-none rounded-xl border border-border bg-surface-raised p-6 font-mono text-sm leading-relaxed text-text-primary outline-none"
+            className="mx-auto block h-full min-h-[600px] w-full max-w-[820px] resize-none rounded-xl border border-border bg-surface-raised p-6 font-mono text-sm leading-relaxed text-text-primary outline-none disabled:opacity-75"
           />
         ) : (
           <div
@@ -723,7 +741,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
             <select
               value={commentCat}
               onChange={(e) => setCommentCat(e.target.value as AnnotationCategory)}
-              className="rounded border border-border bg-surface px-1.5 py-0.5 text-[11px]"
+              className="rounded border border-border bg-surface px-1.5 py-0.5 text-xs"
             >
               <option value="style">文风润色</option>
               <option value="logic">逻辑冲突</option>
@@ -731,7 +749,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
               <option value="memo">灵感备忘</option>
             </select>
           </div>
-          <div className="mb-2 truncate rounded bg-surface px-2 py-1 text-[11px] text-text-muted">
+          <div className="mb-2 truncate rounded bg-surface px-2 py-1 text-xs text-text-muted">
             “{selectionState.text}”
           </div>
           <textarea
@@ -762,25 +780,25 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = ({
       )}
 
       {/* Bottom Status Bar */}
-      <footer className="flex h-8 shrink-0 items-center justify-between border-t border-border bg-surface/90 px-4 text-[11px] text-text-secondary">
-        <div className="flex items-center gap-3">
-          <span>本章 {charCount.toLocaleString()} 字</span>
-          <span>·</span>
-          <span>全书 {(activeProject?.wordCount ?? 0).toLocaleString()} 字</span>
-          <span>·</span>
-          <span className={activeTab.dirty ? 'text-warning font-medium' : 'text-success'}>
+      <footer className="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border bg-surface/90 px-3 py-1 text-xs text-text-secondary">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 whitespace-nowrap">
+          <span className="shrink-0">本章 {charCount.toLocaleString()} 字</span>
+          <span aria-hidden="true">·</span>
+          <span className="shrink-0">全书 {(activeProject?.wordCount ?? 0).toLocaleString()} 字</span>
+          <span aria-hidden="true">·</span>
+          <span className={`shrink-0 ${activeTab.dirty ? 'text-warning font-medium' : 'text-success'}`}>
             {activeTab.dirty ? '● 自动保存中...' : '✓ 已自动保存'}
           </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 whitespace-nowrap">
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowGoalPopover((v) => !v)}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent-soft hover:text-accent"
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent-soft hover:text-accent"
             >
-              <Target className="h-3 w-3 text-accent" />
+              <Target className="h-3 w-3 shrink-0 text-accent" />
               <span>
                 目标 {charCount}/{(config?.wordGoalPerChapter ?? 3000).toLocaleString()}
               </span>

@@ -11,7 +11,6 @@ import {
   Globe2,
   ListTree,
   Lock,
-  Sparkles,
   Users
 } from 'lucide-react'
 import type { AssetNode } from '@shared/types'
@@ -38,7 +37,7 @@ interface AssetCategoryPanelProps {
   assets: AssetNode[]
   activeTabRelPath: string | null
   onOpenFile: (relPath: string, displayName: string) => Promise<void>
-  onOpenCompleteModal: (category: AssetCategoryKey) => void
+  onOpenCompleteModal?: (category: AssetCategoryKey) => void
   onCreateOutlineFromWorld: (worldRelPath?: string) => void
   onCreateProseFromOutline: (outlineRelPath?: string) => void
   onExportAssets: (params: {
@@ -95,7 +94,6 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
   assets,
   activeTabRelPath,
   onOpenFile,
-  onOpenCompleteModal,
   onCreateOutlineFromWorld,
   onCreateProseFromOutline,
   onExportAssets,
@@ -192,20 +190,10 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
                   mergeMode: 'merged'
                 })
               }
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 py-0.5 text-[11px] text-text-secondary hover:border-accent hover:text-accent"
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 py-0.5 text-xs text-text-secondary hover:border-accent hover:text-accent"
             >
               <Download className="h-3 w-3" />
               导出
-            </button>
-          )}
-          {activeMeta && (
-            <button
-              type="button"
-              onClick={() => onOpenCompleteModal(activeMeta.key)}
-              className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
-            >
-              <Sparkles className="h-3 w-3" />
-              补全
             </button>
           )}
           <button
@@ -229,7 +217,7 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
 
       {/* Multi-select action bar when viewing 正文 */}
       {selectedCategory === 'prose' && activeDocs.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border/60 bg-surface-raised/70 px-2.5 py-1.5 text-[10px]">
+        <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border/60 bg-surface-raised/70 px-2.5 py-1.5 text-[0.75rem]">
           {selectedProsePaths.length > 0 ? (
             <>
               <span className="font-semibold text-accent">已选 {selectedProsePaths.length} 章</span>
@@ -301,7 +289,7 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
                     </span>
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-text-primary">{cat.label}</div>
-                      <div className="text-[10px] text-text-muted">
+                      <div className="text-[0.75rem] text-text-muted">
                         {isEmpty ? '空' : `${list.length} 份文档`}
                       </div>
                     </div>
@@ -310,11 +298,11 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
                   {isEmpty ? (
                     <button
                       type="button"
-                      onClick={() => onOpenCompleteModal(cat.key)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
+                      onClick={() => setSelectedCategory(cat.key)}
+                      className="rounded-lg p-1 text-text-muted hover:text-accent"
+                      title={`打开${cat.label}`}
                     >
-                      <Sparkles className="h-3 w-3" />
-                      补全
+                      <ChevronRight className="h-4 w-4" />
                     </button>
                   ) : (
                     <div className="flex shrink-0 items-center gap-1">
@@ -348,15 +336,7 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
         ) : activeDocs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-border p-4 text-center">
             <div className="text-xs font-semibold text-text-secondary">空</div>
-            <p className="mt-1 text-[11px] text-text-muted">当前分类暂无「{activeMeta.label}」文档</p>
-            <button
-              type="button"
-              onClick={() => onOpenCompleteModal(activeMeta.key)}
-              className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:opacity-95"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              召唤 Agent 补全{activeMeta.label}
-            </button>
+            <p className="mt-1 text-xs text-text-muted">当前分类暂无「{activeMeta.label}」文档</p>
           </div>
         ) : (
           <div className="space-y-1">
@@ -381,7 +361,7 @@ export const AssetCategoryPanel: React.FC<AssetCategoryPanelProps> = ({
                     {isMultiSelected && <Check className="h-3 w-3 shrink-0 text-accent" />}
                     <span className="truncate">{doc.displayName}</span>
                   </span>
-                  <span className="flex shrink-0 items-center gap-1 text-[10px] text-text-muted">
+                  <span className="flex shrink-0 items-center gap-1 text-[0.75rem] text-text-muted">
                     {doc.wordCount > 0 && <span>{doc.wordCount}字</span>}
                     {doc.locked && <Lock className="h-3 w-3 text-warning" />}
                   </span>

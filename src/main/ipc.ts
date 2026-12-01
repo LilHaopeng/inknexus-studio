@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
 import type {
@@ -8,32 +9,38 @@ import type {
   AnnotationReply,
   AnnotationThread,
   AppConfig,
+  BatchImportItem,
+  ChatImageAttachment,
+  ChatQuoteRef,
+  ChatToolLogItem,
   CreationIntent,
   CreationMode,
+  ExportFormat,
+  ExportScope,
+  ImageMediaType,
+  ImportFileRole,
   ImportedFileItem,
   PermissionMode,
   ProjectCategory,
   ReviewHistoryEntry,
   ReviewMode,
+  SessionPermissionPolicy,
   SkillId,
   StorageScope,
+  StreamChunkEvent,
   SubTemplateId,
-  SwarmJobConfig
+  SwarmJobConfig,
+  WebSearchProviderId
 } from '@shared/types'
 import { stripAgentMarkupForDisplay } from '../shared/agent-markup-filter'
-import { AppDataStore, type SecretVault } from './storage/appdata-store'
+import { AppDataStore, resolveDefaultWorkspaceRoot, type SecretVault } from './storage/appdata-store'
 import { SkillLoader } from './orchestrator/skill-loader'
 import { PromptComposer } from './orchestrator/prompt-composer'
 import { ContextAssembler } from './orchestrator/context-assembler'
 import { ProjectManager } from './workspace/project-manager'
 import { ImporterService } from './workspace/importer'
 import { PythonRunner } from './workspace/python-runner'
-import { RadarService } from './workspace/radar-service'
-import {
-  captureInteractiveRadarBrowser,
-  capturePublicChartWithBuiltinBrowser,
-  openInteractiveRadarBrowser
-} from './workspace/radar-browser'
+import { exportProjectEnhanced, inspectProjectExportAvailability } from './workspace/project-export'
 import { AgentDiscoveryService } from './bridge/discovery'
 import { CliSubprocessRunner } from './bridge/cli-adapters'
 import { AcpBridgeRunner } from './bridge/acp-adapter'
@@ -42,6 +49,12 @@ import { ApiAgentRunner } from './bridge/api-agent-adapter'
 import { SwarmCoordinator, parseReviewOutput } from './swarm/swarm-coordinator'
 import { SkillUpdaterService } from './updater/skill-updater'
 import { APP_GITHUB_OWNER, APP_GITHUB_REPO, AppUpdaterService } from './updater/app-updater'
+import { NovelCordisKernel, createNovelCordisKernel } from './harness/cordis-kernel'
+import { NovelWorkspaceGuard, registerWorkspaceGuardPlugin } from './harness/workspace-guard-plugin'
+import { NovelToolExecutor, registerNovelToolsPlugin } from './harness/novel-tools-plugin'
+import { TokenMeterService, registerTokenMeterPlugin } from './harness/token-meter-plugin'
+import { DshSidecarBridge } from './harness/dsh-sidecar-bridge'
+import { InsGroupEngine } from './harness/ins-group-engine'
 
 const electronVault: SecretVault = {
   encrypt(plain: string): string {
@@ -67,7 +80,6 @@ export class StudioRuntime {
   public readonly projectManager: ProjectManager
   public readonly importer: ImporterService
   public readonly pythonRunner: PythonRunner
-  public readonly radarService: RadarService
   public readonly skillUpdater: SkillUpdaterService
   public readonly appUpdater: AppUpdaterService
   public readonly discovery: AgentDiscoveryService
@@ -76,9 +88,16 @@ export class StudioRuntime {
   public readonly apiPresets: ApiPresetService
   public readonly apiRunner: ApiAgentRunner
   public readonly swarm: SwarmCoordinator
+  public readonly cordisKernel: NovelCordisKernel
+  public readonly workspaceGuard: NovelWorkspaceGuard
+  public readonly novelTools: NovelToolExecutor
+  public readonly tokenMeter: TokenMeterService
+  public readonly dshSidecar: DshSidecarBridge
+  public readonly insGroup: InsGroupEngine
 
   private cachedLocalAgents: AgentBackendInfo[] = []
   private activeChatControllers = new Map<string, AbortController>()
+  private preSkillUpdateSessionIds = new Set<string>()
 
   constructor(
     private readonly getMainWindow: () => BrowserWindow | null,
@@ -94,7 +113,6 @@ export class StudioRuntime {
     this.projectManager = new ProjectManager(this.store)
     this.importer = new ImporterService(this.projectManager)
     this.pythonRunner = new PythonRunner(this.skillLoader)
-    this.radarService = new RadarService(this.skillLoader, this.store)
     this.skillUpdater = new SkillUpdaterService(this.skillLoader, this.store)
     this.appUpdater = new AppUpdaterService()
     this.discovery = new AgentDiscoveryService(this.store.rootDir)
@@ -102,6 +120,119 @@ export class StudioRuntime {
     this.acpRunner = new AcpBridgeRunner()
     this.apiPresets = new ApiPresetService(this.store)
     this.apiRunner = new ApiAgentRunner(this.store, this.projectManager)
+
+    this.cordisKernel = createNovelCordisKernel()
+    this.workspaceGuard = registerWorkspaceGuardPlugin(
+      this.cordisKernel,
+      () => this.store.getConfig().workspaceRoot
+    )
+    this.tokenMeter = registerTokenMeterPlugin(this.cordisKernel)
+    this.novelTools = registerNovelToolsPlugin(this.cordisKernel, {
+      store: this.store,
+      projectManager: this.projectManager,
+      guard: this.workspaceGuard,
+      pythonRunner: this.pythonRunner
+    })
+    this.dshSidecar = new DshSidecarBridge({
+      store: this.store,
+      workspaceRoot: this.store.getConfig().workspaceRoot,
+      guard: this.workspaceGuard
+    })
+
+    this.insGroup = new InsGroupEngine({
+      store: this.store,
+      projectManager: this.projectManager,
+      guard: this.workspaceGuard,
+      tools: this.novelTools,
+      tokenMeter: this.tokenMeter,
+      kernel: this.cordisKernel,
+      loadReviewStandards: (mode, subTemplate) =>
+        this.skillLoader.loadReviewStandardsMarkdown(mode, subTemplate),
+      runAgent: async ({ sessionId, member, selection, systemPrompt, userPrompt, imageAttachments, pureDialogue, webSearchEnabled, projectRoot, signal, onEvent }) => {
+        const requestId = `dsh_${crypto.randomBytes(4).toString('hex')}`
+        let capturedTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
+        let exactTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
+        const emitChunk = (ev: StreamChunkEvent) => {
+          if (onEvent) {
+            onEvent(ev)
+          } else {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        }
+        const forwardEvent = (ev: unknown) => {
+          const typed = {
+            ...(ev as StreamChunkEvent),
+            swarmSessionId: sessionId,
+            memberRole: member.role,
+            memberId: member.id,
+            memberName: member.displayName
+          }
+          if (typed.type === 'telemetry') {
+            if (typed.telemetry.isEstimated && exactTelemetry) {
+              return
+            }
+            capturedTelemetry = typed.telemetry
+            if (!typed.telemetry.isEstimated) {
+              exactTelemetry = typed.telemetry
+            }
+          }
+          emitChunk(typed)
+        }
+        const effectiveContextWindow =
+          selection.contextWindowOverride ||
+          this.store.getConfig().cliContextWindows?.[selection.backendId] ||
+          this.store.getApiSecrets()[selection.backendId]?.contextWindowTokens
+        const tracker = this.tokenMeter.createStreamTracker({
+          backendId: selection.backendId,
+          model: selection.model,
+          contextWindowTokens: effectiveContextWindow,
+          promptText: `${systemPrompt}\n${userPrompt}`,
+          sourceLabel: selection.backendId.startsWith('api-') ? 'API 精确遥测' : 'CLI 实时估算'
+        })
+        const effectiveProjectRoot = projectRoot || this.store.ensureEmptySandboxDir()
+        const res = await this.executeAgentTurn({
+          requestId,
+          selection,
+          systemPrompt,
+          userPrompt,
+          imageAttachments,
+          pureDialogue,
+          webSearchEnabled,
+          projectRoot: effectiveProjectRoot,
+          permissionMode: 'diff-review',
+          signal,
+          onEvent: (ev) => {
+            const typed = {
+              ...(ev as StreamChunkEvent),
+              swarmSessionId: sessionId,
+              memberRole: member.role,
+              memberId: member.id,
+              memberName: member.displayName
+            }
+            if (typed.type === 'text_delta' || typed.type === 'thinking_delta') {
+              const snap = tracker.onDelta(typed.delta, typed.type === 'thinking_delta' ? 'thinking' : 'text')
+              if (!exactTelemetry) {
+                forwardEvent({ requestId, type: 'telemetry', telemetry: snap })
+              }
+              emitChunk(typed)
+              return
+            }
+            forwardEvent(typed)
+          }
+        })
+        const finalTelemetry = exactTelemetry ?? capturedTelemetry ?? tracker.getSnapshot()
+        return {
+          fullText: res.fullText,
+          thinkingText: res.thinkingText,
+          telemetry: finalTelemetry,
+          toolLogs: res.toolLogs,
+          durationMs: res.durationMs
+        }
+      },
+      onSessionUpdated: (session) => {
+        this.getMainWindow()?.webContents.send('swarmBoard:session-updated', session)
+      }
+    })
 
     this.swarm = new SwarmCoordinator(this.store, this.composer, this.contextAssembler, {
       runAgent: async ({ selection, systemPrompt, userPrompt, projectRoot, signal }) => {
@@ -132,7 +263,8 @@ export class StudioRuntime {
   }
 
   async refreshLocalAgents(): Promise<AgentBackendInfo[]> {
-    this.cachedLocalAgents = await this.discovery.discoverLocalAgents()
+    const hasDeepSeekApiKey = Boolean(this.store.getApiSecrets()['api-deepseek']?.apiKey)
+    this.cachedLocalAgents = await this.discovery.discoverLocalAgents({ hasDeepSeekApiKey })
     return this.cachedLocalAgents
   }
 
@@ -141,16 +273,35 @@ export class StudioRuntime {
     selection: AgentSelection
     systemPrompt: string
     userPrompt: string
+    imageAttachments?: ChatImageAttachment[]
+    pureDialogue?: boolean
+    webSearchEnabled?: boolean
     projectRoot: string
     targetRelPath?: string
     permissionMode: PermissionMode
     sessionId?: string
     signal?: AbortSignal
     onEvent: (ev: unknown) => void
-  }): Promise<{ fullText: string; thinkingText: string; sessionId?: string }> {
-    if (params.selection.backendId.startsWith('api-')) {
+  }): Promise<{
+    fullText: string
+    thinkingText: string
+    sessionId?: string
+    toolLogs?: ChatToolLogItem[]
+    durationMs?: number
+  }> {
+    const cfg = this.store.getConfig()
+    const effectiveWebSearch = params.webSearchEnabled ?? cfg.webSearchEnabled ?? false
+    const configuredCliWindow = cfg.cliContextWindows?.[params.selection.backendId]
+    const resolvedSelection: AgentSelection =
+      params.selection.contextWindowOverride || !configuredCliWindow
+        ? params.selection
+        : { ...params.selection, contextWindowOverride: configuredCliWindow }
+
+    if (resolvedSelection.backendId.startsWith('api-')) {
       return this.apiRunner.run({
         ...params,
+        webSearchEnabled: effectiveWebSearch,
+        selection: resolvedSelection,
         onEvent: (ev) => params.onEvent(ev)
       })
     }
@@ -158,19 +309,41 @@ export class StudioRuntime {
     if (this.cachedLocalAgents.length === 0) {
       await this.refreshLocalAgents()
     }
-    const local = this.cachedLocalAgents.find((a) => a.id === params.selection.backendId)
-    if (!local) throw new Error(`未知 Agent 后端：${params.selection.backendId}`)
+    const local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    if (!local) throw new Error(`未知 Agent 后端：${resolvedSelection.backendId}`)
 
-    if (local.kind === 'acp' && local.executablePath && local.id !== 'agy-cli') {
-      const acpArgs = local.id === 'gemini-cli' ? ['--acp'] : ['acp']
-      return this.acpRunner.run(local.executablePath, acpArgs, {
+    let effectiveLocal = local
+    if (local.id === 'dsh-cli' && !process.env.DEEPSEEK_API_KEY) {
+      const dsSecret = this.store.getApiSecrets()['api-deepseek']?.apiKey
+      if (dsSecret) {
+        effectiveLocal = {
+          ...local,
+          customEnv: {
+            ...(local.customEnv ?? {}),
+            DEEPSEEK_API_KEY: dsSecret
+          }
+        }
+      }
+    }
+
+    if (
+      effectiveLocal.kind === 'acp' &&
+      effectiveLocal.executablePath &&
+      !['agy-cli', 'gemini-cli', 'qoder-cli'].includes(effectiveLocal.id)
+    ) {
+      const acpArgs = ['acp']
+      return this.acpRunner.run(effectiveLocal.executablePath, acpArgs, {
         ...params,
+        webSearchEnabled: effectiveWebSearch,
+        selection: resolvedSelection,
         onEvent: (ev) => params.onEvent(ev)
       })
     }
 
-    return this.cliRunner.run(local, {
+    return this.cliRunner.run(effectiveLocal, {
       ...params,
+      webSearchEnabled: effectiveWebSearch,
+      selection: resolvedSelection,
       onEvent: (ev) => params.onEvent(ev)
     })
   }
@@ -231,12 +404,14 @@ export class StudioRuntime {
       version: this.appUpdater.getCurrentVersion(),
       author: '@LilHaopeng',
       repoUrl: `https://github.com/${APP_GITHUB_OWNER}/${APP_GITHUB_REPO}`,
-      authorUrl: `https://github.com/${APP_GITHUB_OWNER}`
+      authorUrl: `https://github.com/${APP_GITHUB_OWNER}`,
+      isSmoke: process.argv.some((a) => a.startsWith('--smoke-'))
     }))
     ipcMain.handle('app:openExternal', (_, url: string) => shell.openExternal(url))
 
     // Config
     ipcMain.handle('config:get', () => this.store.getConfig())
+    ipcMain.handle('config:getDefaultWorkspaceRoot', () => resolveDefaultWorkspaceRoot())
     ipcMain.handle('config:save', (_, patch: Partial<AppConfig>) => {
       const saved = this.store.saveConfig(patch)
       if (patch.theme) {
@@ -293,9 +468,21 @@ export class StudioRuntime {
       this.projectManager.deleteProjectFolder(ws, projectRoot)
       return this.projectManager.scanWorkspaceProjects(ws)
     })
-    ipcMain.handle('projects:radarReports', (_, workspaceRoot?: string) =>
-      this.radarService.scanReports(workspaceRoot || this.store.getConfig().workspaceRoot)
-    )
+    ipcMain.handle('projects:pickExportDir', async (_, defaultDir?: string) => {
+      const cfg = this.store.getConfig()
+      const candidate = [cfg.lastExportDir, defaultDir, cfg.workspaceRoot].find(
+        (d) => typeof d === 'string' && d.trim().length > 0 && fs.existsSync(d)
+      )
+      const res = await dialog.showOpenDialog({
+        title: '选择导出保存目录',
+        defaultPath: candidate,
+        properties: ['openDirectory', 'createDirectory']
+      })
+      if (res.canceled || !res.filePaths[0]) return null
+      const picked = res.filePaths[0]
+      this.store.saveConfig({ lastExportDir: picked })
+      return picked
+    })
 
     // Canon locks
     ipcMain.handle('canon:list', (_, projectRoot: string) => this.store.listCanonLocks(projectRoot))
@@ -306,20 +493,114 @@ export class StudioRuntime {
     // Dialogs & Importer
     ipcMain.handle('dialog:pickFiles', async () => {
       const res = await dialog.showOpenDialog({
-        title: '选择作品或素材文件（支持多选）',
+        title: '选择作品、ZIP 工程包或素材文件（支持多选）',
         properties: ['openFile', 'multiSelections'],
-        filters: [{ name: '文档与小说', extensions: ['pdf', 'docx', 'txt', 'md'] }]
+        filters: [{ name: '作品工程包与文档素材', extensions: ['zip', 'pdf', 'docx', 'txt', 'md'] }]
       })
       return res.canceled ? [] : res.filePaths
     })
-    ipcMain.handle('dialog:pickFolder', async () => {
+    ipcMain.handle('dialog:pickAttachments', async () => {
       const res = await dialog.showOpenDialog({
-        title: '选择作品文件夹',
-        properties: ['openDirectory']
+        title: '上传图片或参考素材（图片 / ZIP / PDF / Docx / TXT / MD）',
+        properties: ['openFile', 'multiSelections'],
+        filters: [
+          {
+            name: '所有支持素材',
+            extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'zip', 'pdf', 'docx', 'txt', 'md']
+          },
+          { name: '图片素材', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] },
+          { name: '文档与作品包', extensions: ['zip', 'pdf', 'docx', 'txt', 'md'] }
+        ]
+      })
+      if (res.canceled || res.filePaths.length === 0) {
+        return { images: [], files: [] }
+      }
+      const imgExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
+      const imagePaths: string[] = []
+      const docPaths: string[] = []
+      for (const fp of res.filePaths) {
+        if (imgExts.has(path.extname(fp).toLowerCase())) {
+          imagePaths.push(fp)
+        } else {
+          docPaths.push(fp)
+        }
+      }
+      const images: ChatImageAttachment[] = []
+      for (const fp of imagePaths.slice(0, 6)) {
+        images.push(this.store.saveImageAttachment({ sourcePath: fp }))
+      }
+      const files = docPaths.length > 0 ? await this.importer.parseBatchImportFiles(docPaths) : []
+      return { images, files }
+    })
+    ipcMain.handle('dialog:pickImages', async () => {
+      const res = await dialog.showOpenDialog({
+        title: '选择图片参考素材（支持多选，最多 6 张）',
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: '图片素材', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }]
+      })
+      if (res.canceled || res.filePaths.length === 0) return []
+      const out: ChatImageAttachment[] = []
+      for (const fp of res.filePaths.slice(0, 6)) {
+        out.push(this.store.saveImageAttachment({ sourcePath: fp }))
+      }
+      return out
+    })
+    ipcMain.handle(
+      'attachments:saveImage',
+      (
+        _,
+        input: {
+          dataBase64?: string
+          sourcePath?: string
+          name?: string
+          mediaType?: ImageMediaType
+          width?: number
+          height?: number
+        }
+      ) => this.store.saveImageAttachment(input)
+    )
+    ipcMain.handle('attachments:readFull', (_, localPath: string) =>
+      this.store.readImageAttachmentDataUrl(localPath)
+    )
+    ipcMain.handle('dialog:pickFolder', async (_, defaultPath?: string) => {
+      const candidate = [defaultPath, this.store.getConfig().workspaceRoot].find(
+        (d) => typeof d === 'string' && d.trim().length > 0 && fs.existsSync(d)
+      )
+      const res = await dialog.showOpenDialog({
+        title: '选择本地小说工作目录',
+        defaultPath: candidate,
+        properties: ['openDirectory', 'createDirectory']
       })
       return res.canceled ? null : res.filePaths[0] ?? null
     })
     ipcMain.handle('importer:parsePaths', (_, paths: string[]) => this.importer.parsePaths(paths))
+    ipcMain.handle('importer:parseBatch', (_, paths: string[]) => this.importer.parseBatchImportFiles(paths))
+    ipcMain.handle(
+      'importer:archiveBatchToUnclassified',
+      (_, params: { items: BatchImportItem[] }) =>
+        this.importer.archiveBatchToUnclassified({
+          items: params.items,
+          workspaceRoot: this.store.getConfig().workspaceRoot,
+          store: this.store
+        })
+    )
+    ipcMain.handle('dialog:pickZip', async () => {
+      const res = await dialog.showOpenDialog({
+        title: '选择完整作品工程包 (.zip)',
+        properties: ['openFile'],
+        filters: [{ name: '作品工程包', extensions: ['zip'] }]
+      })
+      return res.canceled ? null : res.filePaths[0] ?? null
+    })
+    ipcMain.handle('importer:previewZip', (_, zipPath: string) => this.importer.previewProjectZip(zipPath))
+    ipcMain.handle(
+      'importer:importZip',
+      (_, params: { zipPath: string; title?: string; mode?: CreationMode; backupOriginal?: boolean }) =>
+        this.importer.importProjectZip({
+          ...params,
+          workspaceRoot: this.store.getConfig().workspaceRoot
+        })
+    )
     ipcMain.handle(
       'importer:materialize',
       (_, params: { parentDir?: string; title: string; mode: CreationMode; files: ImportedFileItem[] }) => {
@@ -370,10 +651,76 @@ export class StudioRuntime {
       const list = this.skillUpdater.listRegistry()
       return Promise.all(list.map((s) => this.skillUpdater.checkSkillUpdate(s.id).catch(() => s)))
     })
-    ipcMain.handle('skills:pullUpdate', (_, skillId: SkillId) => this.skillUpdater.pullSkillUpdate(skillId))
+    ipcMain.handle('skills:pullUpdate', (_, skillId: SkillId) => {
+      for (const s of this.insGroup.listSessions()) {
+        this.preSkillUpdateSessionIds.add(s.id)
+      }
+      return this.skillUpdater.pullSkillUpdate(skillId)
+    })
+    ipcMain.handle('skills:pullAllUpdates', (_, candidateIds?: SkillId[]) => {
+      for (const s of this.insGroup.listSessions()) {
+        this.preSkillUpdateSessionIds.add(s.id)
+      }
+      return this.skillUpdater.pullAllUpdatableSkills(candidateIds)
+    })
+    ipcMain.handle('skills:pickLocal', async () => {
+      const win = this.getMainWindow()
+      const choice = win
+        ? await dialog.showMessageBox(win, {
+            type: 'question',
+            buttons: ['选择 Skill 文件夹', '选择 Skill .zip 包', '取消'],
+            defaultId: 0,
+            cancelId: 2,
+            title: '导入本地 Skill',
+            message: '请选择要导入的本地 Skill 来源形态'
+          })
+        : { response: 0 }
+      if (choice.response === 2) return null
+      if (choice.response === 1) {
+        const res = await dialog.showOpenDialog({
+          title: '选择 Skill 压缩包 (.zip)',
+          properties: ['openFile'],
+          filters: [{ name: 'Skill 压缩包', extensions: ['zip'] }]
+        })
+        return res.canceled ? null : res.filePaths[0] ?? null
+      }
+      const res = await dialog.showOpenDialog({
+        title: '选择包含 SKILL.md 的本地 Skill 文件夹',
+        properties: ['openDirectory']
+      })
+      return res.canceled ? null : res.filePaths[0] ?? null
+    })
+    ipcMain.handle('skills:importLocal', (_, sourcePath: string) => this.skillUpdater.importLocalSkill(sourcePath))
+    ipcMain.handle('skills:installGithub', (_, repoUrl: string) => this.skillUpdater.installSkillFromGithub(repoUrl))
+    ipcMain.handle(
+      'skills:createCustom',
+      (_, params: { id: string; name: string; description: string; content: string }) =>
+        this.skillUpdater.createCustomSkill(params)
+    )
+    ipcMain.handle('skills:toggleEnabled', (_, id: SkillId, enabled: boolean) =>
+      this.skillUpdater.toggleSkillEnabled(id, enabled)
+    )
+    ipcMain.handle('skills:deleteCustom', (_, id: SkillId) => this.skillUpdater.deleteCustomSkill(id))
+    ipcMain.handle('skills:syncBuiltin', () => {
+      const synced = this.skillLoader.syncBuiltinSkills()
+      return {
+        updated: synced.updated,
+        unchanged: synced.unchanged,
+        registry: this.skillUpdater.listRegistry()
+      }
+    })
 
     // App Self-Updater
     ipcMain.handle('updater:check', () => this.appUpdater.checkForUpdates())
+    ipcMain.handle('updater:getPending', () => this.appUpdater.getPendingUpdate())
+    ipcMain.handle(
+      'updater:downloadUpdate',
+      (_, params: { version: string; downloadUrl: string; assetName: string }) =>
+        this.appUpdater.downloadUpdate(params, (percent, label) => {
+          this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
+        })
+    )
+    ipcMain.handle('updater:installPendingAndRelaunch', () => this.appUpdater.installPendingAndRelaunch())
     ipcMain.handle('updater:downloadAndInstall', (_, downloadUrl: string, assetName: string) =>
       this.appUpdater.downloadAndInstall(downloadUrl, assetName, (percent, label) => {
         this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
@@ -383,19 +730,110 @@ export class StudioRuntime {
     // Agents & API Presets
     ipcMain.handle('agents:discover', () => this.refreshLocalAgents())
     ipcMain.handle('agents:getBridgePaths', () => this.discovery.getBridgePaths())
-    ipcMain.handle('agents:testLocal', (_, backend: AgentBackendInfo) => this.discovery.testLocalAgent(backend))
+    ipcMain.handle('agents:launchLogin', (_, backend: AgentBackendInfo) =>
+      this.discovery.launchCliLoginTerminal(backend)
+    )
+    ipcMain.handle('agents:testLocal', async (_, backend: AgentBackendInfo) => {
+      if (!backend.executablePath || backend.status === 'not-installed') {
+        return {
+          ok: false,
+          authState: 'needs-login' as const,
+          message: '本机未检测到可执行文件，请先安装或选择其他引擎'
+        }
+      }
+      if (!this.cachedLocalAgents.some((a) => a.id === backend.id)) {
+        this.cachedLocalAgents.push(backend)
+      }
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 25000)
+      const startedAt = Date.now()
+      try {
+        const res = await this.executeAgentTurn({
+          requestId: `test_${Date.now()}`,
+          selection: {
+            backendId: backend.id,
+            model: backend.models[0] || '',
+            reasoning: backend.supportedReasoning?.[0] ?? 'low'
+          },
+          systemPrompt: 'Connectivity test.',
+          userPrompt: 'Reply OK only.',
+          projectRoot: os.tmpdir(),
+          permissionMode: 'diff-review',
+          signal: controller.signal,
+          onEvent: () => {}
+        })
+        const latencyMs = Date.now() - startedAt
+        const cached = this.cachedLocalAgents.find((a) => a.id === backend.id)
+        if (cached) {
+          cached.authState = 'authenticated'
+          cached.authHint = `真机 1-token 实测通过（${(latencyMs / 1000).toFixed(1)}s）`
+          cached.errorMessage = undefined
+        }
+        return {
+          ok: true,
+          authState: 'authenticated' as const,
+          latencyMs,
+          message: `真实对话连通成功（${(latencyMs / 1000).toFixed(1)}s）：${(res.fullText || 'OK').trim().slice(0, 60)}`
+        }
+      } catch (err) {
+        const latencyMs = Date.now() - startedAt
+        const raw = err instanceof Error ? err.message : String(err)
+        const msg = controller.signal.aborted
+          ? '连接超时（25s）：请检查网络代理或 CLI 登录状态'
+          : raw
+        const needsLogin = /登录|login|key|凭据|credential|认证|auth|未就绪|unauthorized|unauthenticated|sign in|401|forbidden/i.test(
+          msg
+        )
+        const authState: 'needs-login' | 'error' = needsLogin ? 'needs-login' : 'error'
+        const cached = this.cachedLocalAgents.find((a) => a.id === backend.id)
+        if (cached) {
+          cached.authState = needsLogin ? 'needs-login' : 'unknown'
+          cached.authHint = msg.slice(0, 140)
+        }
+        return {
+          ok: false,
+          authState,
+          latencyMs,
+          message: msg
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    })
     ipcMain.handle('api:list', () => this.apiPresets.listConfigs())
     ipcMain.handle(
       'api:save',
       (
         _,
         presetId: string,
-        patch: { apiKey?: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }
+        patch: {
+          apiKey?: string
+          endpointId?: string
+          baseUrl?: string
+          models?: string[]
+          supportedReasoning?: import('@shared/types').ReasoningLevel[] | null
+          contextWindowTokens?: number | null
+          enabled?: boolean
+        }
       ) => this.apiPresets.saveConfig(presetId, patch)
     )
     ipcMain.handle('api:test', (_, presetId: string, modelId?: string) => this.apiRunner.testPreset(presetId, modelId))
+    ipcMain.handle('api:fetchModels', (_, presetId: string) => this.apiRunner.fetchAvailableModels(presetId))
     ipcMain.handle('api:exportTemplate', () => this.apiPresets.exportTeamTemplate())
     ipcMain.handle('api:importTemplate', (_, jsonText: string) => this.apiPresets.importTeamTemplate(jsonText))
+    ipcMain.handle('webSearch:getConfig', () => this.store.getWebSearchSummary())
+    ipcMain.handle(
+      'webSearch:saveConfig',
+      (
+        _,
+        patch: {
+          provider?: WebSearchProviderId
+          tavilyKey?: string
+          serperKey?: string
+          bochaKey?: string
+        }
+      ) => this.store.saveWebSearchSettings(patch)
+    )
 
     // Streaming Chat + Optional 1-write-1/2-review pipeline
     ipcMain.handle(
@@ -829,78 +1267,20 @@ export class StudioRuntime {
           category: 'world' | 'outline' | 'prose'
           relPaths: string[]
           mergeMode: 'merged' | 'separate'
+          outputDir?: string
         }
       ) => this.pythonRunner.exportSelectedAssets(params)
     )
-
-    // Market Radar One-Click Scan & Trend Comparison (Built-in Electron Browser + Baseline Fallback)
-    ipcMain.handle('radar:list', (_, workspaceRoot?: string) =>
-      this.radarService.scanReports(workspaceRoot || this.store.getConfig().workspaceRoot)
+    ipcMain.handle('projects:exportAvailability', (_, projectRoot: string) =>
+      inspectProjectExportAvailability(projectRoot)
     )
-    ipcMain.handle('radar:listTrends', () => this.store.listRadarTrends())
-    ipcMain.handle('radar:fetchLive', (_, platform: string) => capturePublicChartWithBuiltinBrowser(platform))
-    ipcMain.handle('radar:openBrowser', (_, platform: string) => openInteractiveRadarBrowser(platform))
-    ipcMain.handle('radar:captureBrowser', () => captureInteractiveRadarBrowser())
     ipcMain.handle(
-      'radar:runScan',
-      async (
-        _,
-        params: {
-          platform: string
-          track: 'short' | 'long' | 'ai-drama' | 'both'
-          notes?: string
-          selection: AgentSelection
-          useBuiltinBrowser?: boolean
-        }
-      ) => {
-        const workspaceRoot = this.store.getConfig().workspaceRoot
-        let liveMeta = undefined
-        let liveCapturedText: string | undefined
-        if (params.useBuiltinBrowser !== false && !(params.notes && params.notes.length > 300)) {
-          liveMeta = await capturePublicChartWithBuiltinBrowser(params.platform)
-          if (liveMeta.ok && liveMeta.extractedText) {
-            liveCapturedText = liveMeta.extractedText
-          }
-        }
-        const { systemPrompt, userPrompt, targetFolderName } = this.radarService.buildScanPrompt({
+      'projects:exportEnhanced',
+      (_, params: { projectRoot: string; title: string; scope: ExportScope; format: ExportFormat; outputDir?: string }) =>
+        exportProjectEnhanced({
           ...params,
-          liveCapturedText
+          store: this.store
         })
-        const res = await this.executeAgentTurn({
-          requestId: `radar_${Date.now()}`,
-          selection: params.selection,
-          systemPrompt,
-          userPrompt,
-          projectRoot: workspaceRoot,
-          permissionMode: 'diff-review',
-          onEvent: () => {}
-        })
-        const created = this.radarService.saveScanResult(workspaceRoot, targetFolderName, res.fullText)
-        return { created, reports: this.radarService.scanReports(workspaceRoot), liveMeta }
-      }
-    )
-    ipcMain.handle(
-      'radar:compareTrends',
-      async (_, params: { folderNames: string[]; selection: AgentSelection }) => {
-        const workspaceRoot = this.store.getConfig().workspaceRoot
-        const all = this.radarService.scanReports(workspaceRoot)
-        const chosen = all.filter((r) => params.folderNames.includes(r.folderName))
-        if (chosen.length === 0) throw new Error('请先选择至少一份扫榜报告')
-        const res = await this.executeAgentTurn({
-          requestId: `trend_${Date.now()}`,
-          selection: params.selection,
-          systemPrompt: '你是资深网文与短剧市场趋势分析师，输出清晰人类可读的趋势研判，禁止输出工程标记。',
-          userPrompt: this.radarService.buildTrendComparePrompt(chosen),
-          projectRoot: workspaceRoot,
-          permissionMode: 'diff-review',
-          onEvent: () => {}
-        })
-        return this.radarService.saveTrendAnalysis(
-          chosen.map((c) => c.folderName),
-          res.fullText,
-          params.selection
-        )
-      }
     )
 
     // Concurrency Queue (Swarm)
@@ -938,5 +1318,586 @@ export class StudioRuntime {
       }
       return '未找到 THIRD_PARTY_LICENSES.md'
     })
+
+    // DSH Cordis Agent Sessions & Persistent INS-Group Board
+    ipcMain.handle('agentSessions:list', () => this.insGroup.listSessions())
+    ipcMain.handle(
+      'agentSessions:create',
+      (
+        _,
+        params?: {
+          title?: string
+          mode?: CreationMode
+          subTemplate?: SubTemplateId
+          targetWordCount?: number
+          wordCountToleranceMode?: import('@shared/types').WordCountToleranceMode
+          wordCountTolerancePct?: number
+          deliveryBatchMode?: import('@shared/types').DeliveryBatchMode
+          deliveryChapterCount?: number
+          chapterAllocationMode?: import('@shared/types').ChapterAllocationMode
+          plannedChapterCount?: number
+          wordsPerChapter?: number
+          stopAfterStage?: import('@shared/types').MilestoneStopAt
+          reviewMode?: ReviewMode
+          writingStyle?: string
+          writingStyleCustom?: string
+          teamEnabled?: boolean
+          genreExplicitlyChosen?: boolean
+          selection?: AgentSelection
+        }
+      ) =>
+        this.insGroup.createSession({
+          customTitle: params?.title,
+          coordinatorSelection: params?.selection,
+          creationParams: {
+            mode: params?.mode,
+            subTemplate: params?.subTemplate,
+            targetWordCount: params?.targetWordCount,
+            wordCountToleranceMode: params?.wordCountToleranceMode,
+            wordCountTolerancePct: params?.wordCountTolerancePct,
+            stopAfterStage: params?.stopAfterStage,
+            reviewMode: params?.reviewMode,
+            writingStyle: params?.writingStyle,
+            writingStyleCustom: params?.writingStyleCustom,
+            teamEnabled: params?.teamEnabled,
+            genreExplicitlyChosen: params?.genreExplicitlyChosen
+          }
+        })
+    )
+    ipcMain.handle('agentSessions:get', (_, id: string) => this.insGroup.getSession(id))
+    ipcMain.handle('agentSessions:rename', (_, id: string, title: string) => this.insGroup.renameSession(id, title))
+    ipcMain.handle('agentSessions:duplicate', (_, id: string) => this.insGroup.duplicateSession(id))
+    ipcMain.handle('agentSessions:forkFromMessage', (_, id: string, messageId: string) =>
+      this.insGroup.forkSessionFromMessage(id, messageId)
+    )
+    ipcMain.handle('agentSessions:delete', (_, id: string) => {
+      this.insGroup.deleteSession(id)
+    })
+    ipcMain.handle('agentSessions:updatePermission', (_, id: string, perm: SessionPermissionPolicy) =>
+      this.insGroup.updatePermission(id, perm)
+    )
+    ipcMain.handle('agentSessions:updateSelection', (_, id: string, selection: AgentSelection) =>
+      this.insGroup.updateCoordinatorSelection(id, selection)
+    )
+    ipcMain.handle(
+      'agentSessions:resolveApproval',
+      (_, id: string, approvalId: string, decision: 'allowed-once' | 'allowed-session' | 'rejected') =>
+        this.insGroup.resolveApproval(id, approvalId, decision)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:sendCoordinatorTurn',
+      async (
+        _,
+        params: {
+          sessionId: string
+          userPrompt: string
+          selection?: AgentSelection
+          mode?: CreationMode
+          subTemplate?: SubTemplateId
+          targetWordCount?: number
+          wordCountToleranceMode?: import('@shared/types').WordCountToleranceMode
+          wordCountTolerancePct?: number
+          deliveryBatchMode?: import('@shared/types').DeliveryBatchMode
+          deliveryChapterCount?: number
+          chapterAllocationMode?: import('@shared/types').ChapterAllocationMode
+          plannedChapterCount?: number
+          wordsPerChapter?: number
+          reviewMode?: ReviewMode
+          writingStyle?: string
+          writingStyleCustom?: string
+          teamEnabled?: boolean
+          genreExplicitlyChosen?: boolean
+          webSearchEnabled?: boolean
+          imageAttachments?: ChatImageAttachment[]
+          quote?: ChatQuoteRef
+          attachedFiles?: Array<{
+            fileName: string
+            role: ImportFileRole
+            charCount: number
+            detectedNovelTitle?: string
+            markdownContent?: string
+          }>
+        }
+      ) => {
+        const existing = this.insGroup.getSession(params.sessionId)
+        if (!existing) throw new Error(`会话不存在：${params.sessionId}`)
+
+        if (params.selection) {
+          this.insGroup.updateCoordinatorSelection(params.sessionId, params.selection)
+        }
+
+        let composedUserMessage = params.userPrompt
+        if (params.attachedFiles && params.attachedFiles.length > 0) {
+          const batchItems: BatchImportItem[] = params.attachedFiles.map((f, idx) => ({
+            id: `att_${idx}`,
+            filePath: f.fileName,
+            fileName: f.fileName,
+            ext: path.extname(f.fileName).toLowerCase() || '.md',
+            selected: true,
+            detectedNovelTitle: f.detectedNovelTitle || existing.creationParams.projectTitle || '导入素材',
+            role: f.role,
+            charCount: f.charCount,
+            previewText: (f.markdownContent || '').slice(0, 220),
+            markdownContent: f.markdownContent || ''
+          }))
+          const batchComposed = this.composer.composeFromBatchImport({
+            items: batchItems,
+            userNotes: params.userPrompt
+          })
+          composedUserMessage = batchComposed.userDraftPrompt
+        }
+
+        const effMode = params.mode ?? existing.creationParams.mode
+        const effSub = params.subTemplate ?? existing.creationParams.subTemplate
+        const isGenreExplicit =
+          params.genreExplicitlyChosen ??
+          (Boolean(existing.creationParams.genreExplicitlyChosen) || existing.projectRoots.length > 0)
+        const hasConfirmedCard = existing.messages.some(
+          (m) => m.confirmCard?.status === 'confirmed' || Boolean(m.projectCard)
+        )
+        const isOpenBrainstorming =
+          existing.projectRoots.length === 0 && !isGenreExplicit && !hasConfirmedCard
+        const usePinnedSkills = this.preSkillUpdateSessionIds.has(params.sessionId)
+        const skillPromptSnippet = isOpenBrainstorming
+          ? this.composer.buildNeutralDiscoverySnippet()
+          : this.composer.buildSkillSystemSnippet(effMode, effSub, usePinnedSkills)
+
+        const result = await this.insGroup.runCoordinatorTurn({
+          sessionId: params.sessionId,
+          userMessage: composedUserMessage,
+          imageAttachments: params.imageAttachments,
+          attachedFiles: params.attachedFiles?.map((f) => ({
+            fileName: f.fileName,
+            charCount: f.charCount,
+            role: f.role,
+            detectedNovelTitle: f.detectedNovelTitle
+          })),
+          quote: params.quote,
+          webSearchEnabled: params.webSearchEnabled,
+          skillPromptSnippet,
+          creationParams: {
+            mode: params.mode,
+            subTemplate: params.subTemplate,
+            targetWordCount: params.targetWordCount,
+            wordCountToleranceMode: params.wordCountToleranceMode,
+            wordCountTolerancePct: params.wordCountTolerancePct,
+            deliveryBatchMode: params.deliveryBatchMode,
+            deliveryChapterCount: params.deliveryChapterCount,
+            chapterAllocationMode: params.chapterAllocationMode,
+            plannedChapterCount: params.plannedChapterCount,
+            wordsPerChapter: params.wordsPerChapter,
+            reviewMode: params.reviewMode,
+            writingStyle: params.writingStyle,
+            writingStyleCustom: params.writingStyleCustom,
+            teamEnabled: params.teamEnabled,
+            ...(params.genreExplicitlyChosen !== undefined
+              ? { genreExplicitlyChosen: params.genreExplicitlyChosen }
+              : {}),
+            attachedFiles: params.attachedFiles?.map((f) => ({
+              fileName: f.fileName,
+              charCount: f.charCount,
+              role: f.role
+            }))
+          },
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+        return result.session
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:editMessageAndResend',
+      async (
+        _,
+        params: {
+          sessionId: string
+          messageId: string
+          newContent: string
+          selection?: AgentSelection
+          imageAttachments?: ChatImageAttachment[]
+        }
+      ) => {
+        const existing = this.insGroup.getSession(params.sessionId)
+        if (!existing) throw new Error(`会话不存在：${params.sessionId}`)
+
+        if (params.selection) {
+          this.insGroup.updateCoordinatorSelection(params.sessionId, params.selection)
+        }
+
+        const usePinnedSkills = this.preSkillUpdateSessionIds.has(params.sessionId)
+        const isOpenBrainstorming =
+          existing.projectRoots.length === 0 &&
+          !existing.creationParams.genreExplicitlyChosen &&
+          !existing.messages.some((m) => m.confirmCard?.status === 'confirmed' || Boolean(m.projectCard))
+        const skillPromptSnippet = isOpenBrainstorming
+          ? this.composer.buildNeutralDiscoverySnippet()
+          : this.composer.buildSkillSystemSnippet(
+              existing.creationParams.mode,
+              existing.creationParams.subTemplate,
+              usePinnedSkills
+            )
+        const result = await this.insGroup.editMessageAndResend({
+          sessionId: params.sessionId,
+          messageId: params.messageId,
+          newContent: params.newContent,
+          imageAttachments: params.imageAttachments,
+          skillPromptSnippet,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+        return result.session
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:regenerateTurn',
+      async (
+        _,
+        params: {
+          sessionId: string
+          messageId: string
+          selection?: AgentSelection
+        }
+      ) => {
+        const existing = this.insGroup.getSession(params.sessionId)
+        if (!existing) throw new Error(`会话不存在：${params.sessionId}`)
+
+        if (params.selection) {
+          this.insGroup.updateCoordinatorSelection(params.sessionId, params.selection)
+        }
+
+        const usePinnedSkills = this.preSkillUpdateSessionIds.has(params.sessionId)
+        const isOpenBrainstorming =
+          existing.projectRoots.length === 0 &&
+          !existing.creationParams.genreExplicitlyChosen &&
+          !existing.messages.some((m) => m.confirmCard?.status === 'confirmed' || Boolean(m.projectCard))
+        const skillPromptSnippet = isOpenBrainstorming
+          ? this.composer.buildNeutralDiscoverySnippet()
+          : this.composer.buildSkillSystemSnippet(
+              existing.creationParams.mode,
+              existing.creationParams.subTemplate,
+              usePinnedSkills
+            )
+        const result = await this.insGroup.regenerateTurn({
+          sessionId: params.sessionId,
+          messageId: params.messageId,
+          skillPromptSnippet,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+        return result.session
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:confirmAndDispatch',
+      async (
+        _,
+        params: {
+          sessionId: string
+          planId: string
+          confirmed: boolean
+          reviewMode: ReviewMode
+          title?: string
+          mode?: CreationMode
+          subTemplate?: SubTemplateId
+          targetWordCount?: number
+          wordCountToleranceMode?: import('@shared/types').WordCountToleranceMode
+          wordCountTolerancePct?: number
+          deliveryBatchMode?: import('@shared/types').DeliveryBatchMode
+          deliveryChapterCount?: number
+          chapterAllocationMode?: import('@shared/types').ChapterAllocationMode
+          plannedChapterCount?: number
+          wordsPerChapter?: number
+          writingStyle?: string
+          writingStyleCustom?: string
+          extraNote?: string
+          needsWorldArchitect?: boolean
+          needsOutlineArchitect?: boolean
+          stopAfterStage?: import('@shared/types').MilestoneStopAt
+        }
+      ) => {
+        if (!params.confirmed) {
+          const sess = this.insGroup.getSession(params.sessionId)
+          if (!sess) throw new Error(`会话不存在：${params.sessionId}`)
+          const planMsg = sess.messages.find((m) => m.confirmCard?.id === params.planId)
+          if (planMsg?.confirmCard) {
+            planMsg.confirmCard.status = 'cancelled'
+            planMsg.actionExecuted = true
+          }
+          sess.messages.push({
+            id: `msg_sys_${Date.now()}`,
+            role: 'assistant',
+            content: params.extraNote?.trim()
+              ? `已收到调整意见：「${params.extraNote.trim()}」。我先暂缓建库与派工，我们继续对话调整方案。`
+              : '好的，先暂缓建库与派工，我们可以继续在对话中打磨设定与体量。',
+            timestamp: Date.now()
+          })
+          sess.updatedAt = Date.now()
+          this.store.saveAgentSession(sess)
+          this.getMainWindow()?.webContents.send('swarmBoard:session-updated', sess)
+          return sess
+        }
+
+        return this.insGroup.confirmPlanAndDispatch({
+          sessionId: params.sessionId,
+          confirmCardId: params.planId,
+          overrides: {
+            reviewMode: params.reviewMode,
+            title: params.title,
+            mode: params.mode,
+            subTemplate: params.subTemplate,
+            targetWordCount: params.targetWordCount,
+            wordCountToleranceMode: params.wordCountToleranceMode,
+            wordCountTolerancePct: params.wordCountTolerancePct,
+            deliveryBatchMode: params.deliveryBatchMode,
+            deliveryChapterCount: params.deliveryChapterCount,
+            chapterAllocationMode: params.chapterAllocationMode,
+            plannedChapterCount: params.plannedChapterCount,
+            wordsPerChapter: params.wordsPerChapter,
+            writingStyle: params.writingStyle,
+            writingStyleCustom: params.writingStyleCustom,
+            extraNote: params.extraNote,
+            needsWorldArchitect: params.needsWorldArchitect,
+            needsOutlineArchitect: params.needsOutlineArchitect,
+            stopAfterStage: params.stopAfterStage
+          },
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:continueCheckpoint',
+      async (
+        _,
+        params: {
+          sessionId: string
+          checkpointId: string
+          decision: 'continue' | 'revise'
+          extraNote?: string
+        }
+      ) =>
+        this.insGroup.continueFromCheckpoint({
+          ...params,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+    )
+
+    ipcMain.handle(
+      'swarmBoard:recoverPipeline',
+      async (
+        _,
+        params: {
+          sessionId: string
+          recoveryId: string
+          action: 'retry-lower-or-off' | 'switch-model-and-resume' | 'dismiss'
+          selection?: AgentSelection
+        }
+      ) =>
+        this.insGroup.resumeFromMonitorRecovery({
+          ...params,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+    )
+
+    ipcMain.handle(
+      'swarmBoard:resumePausedWorkflow',
+      async (
+        _,
+        params: {
+          sessionId: string
+          pausedId?: string
+          action: 'resume' | 'discard'
+          extraNote?: string
+        }
+      ) =>
+        this.insGroup.resumePausedWorkflow({
+          ...params,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+    )
+
+    ipcMain.handle(
+      'swarmBoard:sendToMember',
+      async (_, params: { sessionId: string; memberId: string; message: string }) => {
+        const res = await this.insGroup.sendMessageToMember({
+          sessionId: params.sessionId,
+          memberId: params.memberId,
+          message: params.message,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+        return res.session
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:compactContext',
+      async (
+        _,
+        params: {
+          sessionId: string
+          targetRole?: import('@shared/types').SwarmMemberRole | 'all'
+          targetMemberId?: string
+          focusInstructions?: string
+        }
+      ) => {
+        const res = await this.insGroup.compactSessionContext({
+          ...params,
+          trigger: 'manual',
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+        return res.session
+      }
+    )
+
+    ipcMain.handle(
+      'swarmBoard:switchMemberModel',
+      (_, params: { sessionId: string; memberId: string; selection: AgentSelection }) =>
+        this.insGroup.switchMemberModel(params.sessionId, params.memberId, params.selection)
+    )
+
+    ipcMain.handle('swarmBoard:interruptMember', (_, params: { sessionId: string; memberId: string }) =>
+      this.insGroup.interruptMember(params.sessionId, params.memberId)
+    )
+
+    ipcMain.handle('swarmBoard:killMember', (_, params: { sessionId: string; memberId: string }) =>
+      this.insGroup.killMember(params.sessionId, params.memberId)
+    )
+
+    ipcMain.handle('swarmBoard:stopAll', (_, sessionId: string) =>
+      this.insGroup.stopAllSessionWork(sessionId)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:scheduleTimer',
+      (
+        _,
+        params: {
+          sessionId: string
+          memberId: string
+          delayMs: number
+          reason: string
+          prompt: string
+          mode?: 'once' | 'interval'
+          maxFires?: number
+        }
+      ) =>
+        this.insGroup.scheduleMemberTimer({
+          ...params,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+    )
+
+    ipcMain.handle('swarmBoard:cancelTimer', (_, params: { sessionId: string; timerId: string }) =>
+      this.insGroup.cancelMemberTimer(params.sessionId, params.timerId)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:enqueueMessage',
+      (
+        _,
+        params: {
+          sessionId: string
+          content: string
+          imageAttachments?: ChatImageAttachment[]
+          quote?: ChatQuoteRef
+        }
+      ) =>
+        this.insGroup.enqueueUserMessage(params.sessionId, {
+          content: params.content,
+          imageAttachments: params.imageAttachments,
+          quote: params.quote
+        })
+    )
+
+    ipcMain.handle(
+      'swarmBoard:updateQueuedMessage',
+      (_, params: { sessionId: string; queueId: string; newContent: string }) =>
+        this.insGroup.updateQueuedMessage(params.sessionId, params.queueId, params.newContent)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:removeQueuedMessage',
+      (_, params: { sessionId: string; queueId: string }) =>
+        this.insGroup.removeQueuedMessage(params.sessionId, params.queueId)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:promoteQueuedMessage',
+      (_, params: { sessionId: string; queueId: string }) =>
+        this.insGroup.promoteQueuedMessage(params.sessionId, params.queueId)
+    )
+
+    ipcMain.handle('swarmBoard:consumeQueuedMessage', (_, sessionId: string) =>
+      this.insGroup.consumeNextQueuedMessage(sessionId)
+    )
+
+    ipcMain.handle(
+      'swarmBoard:steer',
+      async (
+        _,
+        params: {
+          sessionId: string
+          content: string
+          targetMemberId?: string
+          imageAttachments?: ChatImageAttachment[]
+          quote?: ChatQuoteRef
+          webSearchEnabled?: boolean
+        }
+      ) => {
+        const existing = this.insGroup.getSession(params.sessionId)
+        if (!existing) throw new Error(`会话不存在：${params.sessionId}`)
+        const usePinnedSkills = this.preSkillUpdateSessionIds.has(params.sessionId)
+        const isOpenBrainstorming =
+          existing.projectRoots.length === 0 &&
+          !existing.creationParams.genreExplicitlyChosen &&
+          !existing.messages.some((m) => m.confirmCard?.status === 'confirmed' || Boolean(m.projectCard))
+        const skillPromptSnippet = isOpenBrainstorming
+          ? this.composer.buildNeutralDiscoverySnippet()
+          : this.composer.buildSkillSystemSnippet(
+              existing.creationParams.mode,
+              existing.creationParams.subTemplate,
+              usePinnedSkills
+            )
+        return this.insGroup.injectSteeringMessage({
+          sessionId: params.sessionId,
+          content: params.content,
+          targetMemberId: params.targetMemberId,
+          imageAttachments: params.imageAttachments,
+          quote: params.quote,
+          webSearchEnabled: params.webSearchEnabled,
+          skillPromptSnippet,
+          onStreamEvent: (ev) => {
+            this.getMainWindow()?.webContents.send('chat:stream', ev)
+          }
+        })
+      }
+    )
+  }
+
+  async dispose(): Promise<void> {
+    this.insGroup.dispose()
+    this.projectManager.stopWatching()
+    await Promise.allSettled([this.dshSidecar.dispose(), this.cordisKernel.dispose()])
   }
 }

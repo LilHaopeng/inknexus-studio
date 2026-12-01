@@ -110,7 +110,7 @@ export const StructuredCardView: React.FC<StructuredCardViewProps> = ({
           <div key={sec.id} className="glass-card p-4 transition hover:border-accent/40">
             <div className="mb-2 flex items-center gap-2">
               <GripVertical className="h-4 w-4 text-text-muted" />
-              <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+              <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[0.75rem] font-semibold text-accent">
                 H{sec.level}
               </span>
               <input

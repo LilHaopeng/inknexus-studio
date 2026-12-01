@@ -4,8 +4,14 @@ import react from '@vitejs/plugin-react'
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [
+      externalizeDepsPlugin({
+        exclude: ['@deepseek-ai/cordis', '@deepseek-ai/dsh-sdk-client', '@deepseek-ai/cosmokit']
+      })
+    ],
     build: {
+      emptyOutDir: true,
+      sourcemap: false,
       rollupOptions: {
         external: ['original-fs']
       }
@@ -19,6 +25,10 @@ export default defineConfig({
   },
   preload: {
     plugins: [externalizeDepsPlugin()],
+    build: {
+      emptyOutDir: true,
+      sourcemap: false
+    },
     resolve: {
       alias: {
         '@shared': resolve('src/shared')
@@ -26,6 +36,10 @@ export default defineConfig({
     }
   },
   renderer: {
+    build: {
+      emptyOutDir: true,
+      sourcemap: false
+    },
     resolve: {
       alias: {
         '@renderer': resolve('src/renderer'),

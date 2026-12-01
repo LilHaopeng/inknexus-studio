@@ -198,7 +198,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({ onLaunchProject }) => {
             </div>
 
             <div className="flex flex-1 flex-wrap items-center justify-end gap-3">
-              <div className="min-w-[290px] max-w-md flex-1">
+              <div className="shrink-0">
                 <AgentSelectorBar
                   value={agentSelection}
                   onChange={setAgentSelection}
@@ -261,7 +261,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({ onLaunchProject }) => {
                               {card.tags.map((t) => (
                                 <span
                                   key={t}
-                                  className="rounded-md bg-surface px-1.5 py-0.5 text-[10px] font-medium text-text-secondary"
+                                  className="rounded-md bg-surface px-1.5 py-0.5 text-[0.75rem] font-medium text-text-secondary"
                                 >
                                   {t}
                                 </span>
@@ -403,7 +403,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({ onLaunchProject }) => {
                         gradients[idx % gradients.length]
                       } p-2 shadow-sm`}
                     >
-                      <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-semibold text-[#202239]">
+                      <span className="rounded bg-white/80 px-1.5 py-0.5 text-[0.75rem] font-semibold text-[#202239]">
                         {p.mode === 'short-webnovel' ? '短篇' : p.mode === 'drama-script' ? '剧本' : '长篇'}
                       </span>
                     </div>
@@ -415,16 +415,16 @@ export const HomeHub: React.FC<HomeHubProps> = ({ onLaunchProject }) => {
                         {p.tags.slice(0, 3).map((t) => (
                           <span
                             key={t}
-                            className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                            className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[0.75rem] font-medium text-accent"
                           >
                             {t}
                           </span>
                         ))}
                       </div>
-                      <div className="mt-2 text-[11px] text-text-secondary">
+                      <div className="mt-2 text-xs text-text-secondary">
                         共 {p.chapterCount} 篇 · {(p.wordCount / 10000).toFixed(1)} 万字
                       </div>
-                      <div className="mt-0.5 text-[10px] text-text-muted">
+                      <div className="mt-0.5 text-[0.75rem] text-text-muted">
                         更新：{new Date(p.lastModified).toLocaleDateString()}
                       </div>
                     </div>

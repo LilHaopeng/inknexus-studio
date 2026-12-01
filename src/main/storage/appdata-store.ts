@@ -3,18 +3,24 @@ import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
 import type {
+  AgentSessionRecord,
   AnnotationReply,
   AnnotationThread,
   AppConfig,
   AppDataStorageReport,
+  ChatImageAttachment,
   ChatMessage,
+  ImageMediaType,
   ProjectStorageBreakdown,
   ProjectSummary,
   RadarTrendAnalysis,
+  ReasoningLevel,
   ReviewHistoryEntry,
   SnapshotRecord,
   StorageScope,
-  SwarmJob
+  SwarmJob,
+  WebSearchProviderId,
+  WebSearchSettingsSummary
 } from '@shared/types'
 
 export interface SecretVault {
@@ -38,22 +44,41 @@ export function resolveDefaultWorkspaceRoot(): string {
   if (isPackagedExe) {
     return path.join(path.dirname(process.execPath), 'Contents')
   }
-  const devWorkspace = 'c:\\Dbackup\\AI小说\\InkNexus'
-  if (fs.existsSync(devWorkspace)) {
+  const devWorkspace = process.env.INKNEXUS_DEV_WORKSPACE?.trim()
+  if (devWorkspace && fs.existsSync(devWorkspace)) {
     return devWorkspace
   }
   return path.join(os.homedir(), 'Documents', 'InkNexus', 'Contents')
 }
 
-export function ensureContentsStructure(rootDir: string): void {
-  try {
-    fs.mkdirSync(rootDir, { recursive: true })
-    for (const sub of ['长文小说', '短篇网文', 'AI剧本', '未分类', '扫榜']) {
-      fs.mkdirSync(path.join(rootDir, sub), { recursive: true })
-    }
-  } catch {
-    // Ignore EACCES when user installs into a read-only folder such as C:\Program Files
+/**
+ * Ensures the workspace root and its 4 standard category subdirectories exist
+ * without crashing on permission-restricted folders.
+ */
+export function ensureContentsStructureSafe(rootDir: string): { ok: boolean; error?: string } {
+  const clean = (rootDir || '').trim()
+  if (!clean) {
+    return { ok: false, error: '工作目录路径不能为空' }
   }
+  try {
+    fs.mkdirSync(clean, { recursive: true })
+    for (const sub of ['长文小说', '短篇网文', 'AI剧本', '未分类']) {
+      fs.mkdirSync(path.join(clean, sub), { recursive: true })
+    }
+    return { ok: true }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    const raw = err instanceof Error ? err.message : String(err)
+    const msg =
+      code === 'EACCES' || code === 'EPERM' || code === 'EROFS'
+        ? `无写入权限，无法创建工作目录（${clean}）：${raw}`
+        : `无法初始化工作目录（${clean}）：${raw}`
+    return { ok: false, error: msg }
+  }
+}
+
+export function ensureContentsStructure(rootDir: string): void {
+  ensureContentsStructureSafe(rootDir)
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -73,7 +98,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   firstLineIndent: true,
   wordGoalPerChapter: 3000,
   maxSnapshotsPerFile: 40,
-  closeBehavior: 'ask'
+  closeBehavior: 'ask',
+  autoUpdate: false,
+  uiScale: 'comfortable',
+  cliContextWindows: {},
+  onboardingCompleted: false,
+  webSearchEnabled: false,
+  webSearchProvider: 'auto',
+  busySendMode: 'queue'
 }
 
 export function hashProjectId(projectRoot: string): string {
@@ -174,11 +206,7 @@ export class AppDataStore {
     const saved = safeReadJson<Partial<AppConfig>>(this.configPath, {})
     const merged = { ...DEFAULT_CONFIG, ...saved }
     const fallbackRoot = resolveDefaultWorkspaceRoot()
-    if (
-      !merged.workspaceRoot ||
-      (!fs.existsSync(merged.workspaceRoot) &&
-        /^c:\\dbackup\\ai小说/i.test(path.resolve(merged.workspaceRoot)))
-    ) {
+    if (!merged.workspaceRoot) {
       merged.workspaceRoot = fallbackRoot
       atomicWriteJson(this.configPath, merged)
     }
@@ -189,19 +217,64 @@ export class AppDataStore {
   }
 
   saveConfig(partial: Partial<AppConfig>): AppConfig {
-    const next = { ...this.getConfig(), ...partial }
+    const prev = this.getConfig()
+    const trimmedWs = typeof partial.workspaceRoot === 'string' ? partial.workspaceRoot.trim() : undefined
+    const next: AppConfig = {
+      ...prev,
+      ...partial,
+      ...(trimmedWs !== undefined ? { workspaceRoot: trimmedWs || prev.workspaceRoot } : {})
+    }
     atomicWriteJson(this.configPath, next)
+    if (trimmedWs && next.workspaceRoot) {
+      const dirRes = ensureContentsStructureSafe(next.workspaceRoot)
+      if (!dirRes.ok) {
+        console.warn('[AppDataStore]', dirRes.error)
+      }
+    }
     return next
   }
 
   // --- Encrypted Secrets Vault ---
-  getApiSecrets(): Record<string, { apiKey: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }> {
-    const raw = safeReadJson<Record<string, { encryptedKey?: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }>>(
-      this.secretsPath,
-      {}
-    )
-    const out: Record<string, { apiKey: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }> = {}
+  getApiSecrets(): Record<
+    string,
+    {
+      apiKey: string
+      endpointId?: string
+      baseUrl?: string
+      models?: string[]
+      supportedReasoning?: ReasoningLevel[]
+      contextWindowTokens?: number
+      enabled?: boolean
+    }
+  > {
+    const raw = safeReadJson<
+      Record<
+        string,
+        {
+          encryptedKey?: string
+          endpointId?: string
+          baseUrl?: string
+          models?: string[]
+          supportedReasoning?: ReasoningLevel[]
+          contextWindowTokens?: number
+          enabled?: boolean
+        }
+      >
+    >(this.secretsPath, {})
+    const out: Record<
+      string,
+      {
+        apiKey: string
+        endpointId?: string
+        baseUrl?: string
+        models?: string[]
+        supportedReasoning?: ReasoningLevel[]
+        contextWindowTokens?: number
+        enabled?: boolean
+      }
+    > = {}
     for (const [id, entry] of Object.entries(raw)) {
+      if (id.startsWith('__websearch_')) continue
       let apiKey = ''
       if (entry.encryptedKey) {
         try {
@@ -215,6 +288,15 @@ export class AppDataStore {
         endpointId: entry.endpointId,
         baseUrl: entry.baseUrl,
         models: entry.models,
+        supportedReasoning: Array.isArray(entry.supportedReasoning) && entry.supportedReasoning.length > 0
+          ? entry.supportedReasoning
+          : undefined,
+        contextWindowTokens:
+          typeof entry.contextWindowTokens === 'number' &&
+          Number.isFinite(entry.contextWindowTokens) &&
+          entry.contextWindowTokens > 0
+            ? Math.round(entry.contextWindowTokens)
+            : undefined,
         enabled: entry.enabled
       }
     }
@@ -223,14 +305,32 @@ export class AppDataStore {
 
   saveApiSecret(
     presetId: string,
-    payload: { apiKey?: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }
+    payload: {
+      apiKey?: string
+      endpointId?: string
+      baseUrl?: string
+      models?: string[]
+      supportedReasoning?: ReasoningLevel[] | null
+      contextWindowTokens?: number | null
+      enabled?: boolean
+    }
   ): void {
-    const raw = safeReadJson<Record<string, { encryptedKey?: string; endpointId?: string; baseUrl?: string; models?: string[]; enabled?: boolean }>>(
-      this.secretsPath,
-      {}
-    )
+    const raw = safeReadJson<
+      Record<
+        string,
+        {
+          encryptedKey?: string
+          endpointId?: string
+          baseUrl?: string
+          models?: string[]
+          supportedReasoning?: ReasoningLevel[]
+          contextWindowTokens?: number
+          enabled?: boolean
+        }
+      >
+    >(this.secretsPath, {})
     const prev = raw[presetId] ?? {}
-    raw[presetId] = {
+    const nextEntry = {
       ...prev,
       ...(payload.apiKey !== undefined
         ? { encryptedKey: payload.apiKey ? this.vault.encrypt(payload.apiKey) : '' }
@@ -240,7 +340,87 @@ export class AppDataStore {
       ...(payload.models !== undefined ? { models: payload.models } : {}),
       ...(payload.enabled !== undefined ? { enabled: payload.enabled } : {})
     }
+    if (payload.supportedReasoning !== undefined) {
+      if (Array.isArray(payload.supportedReasoning) && payload.supportedReasoning.length > 0) {
+        nextEntry.supportedReasoning = payload.supportedReasoning
+      } else {
+        delete nextEntry.supportedReasoning
+      }
+    }
+    if (payload.contextWindowTokens !== undefined) {
+      if (
+        typeof payload.contextWindowTokens === 'number' &&
+        Number.isFinite(payload.contextWindowTokens) &&
+        payload.contextWindowTokens > 0
+      ) {
+        nextEntry.contextWindowTokens = Math.round(payload.contextWindowTokens)
+      } else {
+        delete nextEntry.contextWindowTokens
+      }
+    }
+    raw[presetId] = nextEntry
     atomicWriteJson(this.secretsPath, raw)
+  }
+
+  // --- Encrypted Web Search Engine Keys ---
+  getWebSearchKeys(): { tavily?: string; serper?: string; bocha?: string } {
+    const raw = safeReadJson<Record<string, { encryptedKey?: string }>>(this.secretsPath, {})
+    const decryptSlot = (slot: string): string | undefined => {
+      const enc = raw[slot]?.encryptedKey
+      if (!enc) return undefined
+      try {
+        const plain = this.vault.decrypt(enc).trim()
+        return plain || undefined
+      } catch {
+        return undefined
+      }
+    }
+    return {
+      tavily: decryptSlot('__websearch_tavily__'),
+      serper: decryptSlot('__websearch_serper__'),
+      bocha: decryptSlot('__websearch_bocha__')
+    }
+  }
+
+  getWebSearchSummary(): WebSearchSettingsSummary {
+    const cfg = this.getConfig()
+    const keys = this.getWebSearchKeys()
+    return {
+      provider: cfg.webSearchProvider ?? 'auto',
+      hasTavilyKey: Boolean(keys.tavily),
+      hasSerperKey: Boolean(keys.serper),
+      hasBochaKey: Boolean(keys.bocha)
+    }
+  }
+
+  saveWebSearchSettings(patch: {
+    provider?: WebSearchProviderId
+    tavilyKey?: string
+    serperKey?: string
+    bochaKey?: string
+  }): WebSearchSettingsSummary {
+    if (patch.provider) {
+      this.saveConfig({ webSearchProvider: patch.provider })
+    }
+    const raw = safeReadJson<Record<string, { encryptedKey?: string }>>(this.secretsPath, {})
+    let changed = false
+    const applyKey = (slot: string, value?: string) => {
+      if (value === undefined) return
+      const trimmed = value.trim()
+      if (!trimmed) {
+        delete raw[slot]
+      } else {
+        raw[slot] = { encryptedKey: this.vault.encrypt(trimmed) }
+      }
+      changed = true
+    }
+    applyKey('__websearch_tavily__', patch.tavilyKey)
+    applyKey('__websearch_serper__', patch.serperKey)
+    applyKey('__websearch_bocha__', patch.bochaKey)
+    if (changed) {
+      atomicWriteJson(this.secretsPath, raw)
+    }
+    return this.getWebSearchSummary()
   }
 
   // --- Project Index ---
@@ -485,6 +665,213 @@ export class AppDataStore {
     if (fs.existsSync(this.swarmHistoryPath)) {
       fs.rmSync(this.swarmHistoryPath, { force: true })
     }
+  }
+
+  // --- Agent Sessions (<appData>/agent-sessions/*.json) ---
+  private get agentSessionsDir(): string {
+    return path.join(this.rootDir, 'agent-sessions')
+  }
+
+  private agentSessionPath(sessionId: string): string {
+    const safeId = sessionId.trim().replace(/[^a-zA-Z0-9_-]/g, '_')
+    if (!safeId) {
+      throw new Error(`Invalid agent session id: ${sessionId}`)
+    }
+    return path.join(this.agentSessionsDir, `${safeId}.json`)
+  }
+
+  listAgentSessions(): AgentSessionRecord[] {
+    if (!fs.existsSync(this.agentSessionsDir)) return []
+    const out: AgentSessionRecord[] = []
+    for (const entry of fs.readdirSync(this.agentSessionsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const parsed = safeReadJson<AgentSessionRecord | null>(
+        path.join(this.agentSessionsDir, entry.name),
+        null
+      )
+      if (parsed && typeof parsed.id === 'string' && parsed.id.length > 0) {
+        out.push(parsed)
+      }
+    }
+    return out.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  }
+
+  getAgentSession(id: string): AgentSessionRecord | null {
+    const filePath = this.agentSessionPath(id)
+    if (!fs.existsSync(filePath)) return null
+    return safeReadJson<AgentSessionRecord | null>(filePath, null)
+  }
+
+  saveAgentSession(session: AgentSessionRecord): AgentSessionRecord {
+    const next: AgentSessionRecord = {
+      ...session,
+      updatedAt: session.updatedAt || Date.now()
+    }
+    atomicWriteJson(this.agentSessionPath(next.id), next)
+    return next
+  }
+
+  deleteAgentSession(id: string): void {
+    const filePath = this.agentSessionPath(id)
+    if (fs.existsSync(filePath)) {
+      fs.rmSync(filePath, { force: true })
+    }
+  }
+
+  /**
+   * Returns a dedicated empty sandbox directory under appData (`<rootDir>/empty-sandbox`)
+   * used as CLI `cwd` during pure brainstorming turns when no project is bound yet,
+   * preventing coding CLIs from scanning source code or unrelated folders.
+   */
+  ensureEmptySandboxDir(): string {
+    const dir = path.join(this.rootDir, 'empty-sandbox')
+    fs.mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  // --- Durable Chat Image Attachments (<appData>/attachments/*) ---
+  get attachmentsDir(): string {
+    return path.join(this.rootDir, 'attachments')
+  }
+
+  saveImageAttachment(input: {
+    dataBase64?: string
+    sourcePath?: string
+    name?: string
+    mediaType?: ImageMediaType
+    width?: number
+    height?: number
+  }): ChatImageAttachment {
+    const MAX_BYTES = 12 * 1024 * 1024
+    const extToMime: Record<string, ImageMediaType> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif'
+    }
+    const mimeToExt: Record<ImageMediaType, string> = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/webp': '.webp',
+      'image/gif': '.gif'
+    }
+
+    let rawBuf: Buffer
+    let displayName = path.basename((input.name || input.sourcePath || 'image.png').trim()) || 'image.png'
+    let mediaType: ImageMediaType | undefined = input.mediaType
+
+    if (input.sourcePath) {
+      if (!fs.existsSync(input.sourcePath)) {
+        throw new Error(`图片文件不存在：${input.sourcePath}`)
+      }
+      rawBuf = fs.readFileSync(input.sourcePath)
+      const ext = path.extname(input.sourcePath).toLowerCase()
+      if (!mediaType) {
+        mediaType = extToMime[ext]
+      }
+    } else if (input.dataBase64) {
+      const dataUrlMatch = input.dataBase64.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/)
+      const rawB64 = dataUrlMatch ? dataUrlMatch[2] : input.dataBase64
+      if (!mediaType && dataUrlMatch?.[1]) {
+        const candidate = dataUrlMatch[1].toLowerCase()
+        if (candidate === 'image/png' || candidate === 'image/jpeg' || candidate === 'image/webp' || candidate === 'image/gif') {
+          mediaType = candidate
+        } else if (candidate === 'image/jpg') {
+          mediaType = 'image/jpeg'
+        }
+      }
+      rawBuf = Buffer.from(rawB64, 'base64')
+    } else {
+      throw new Error('缺少图片数据或本地路径')
+    }
+
+    if (!mediaType) {
+      const ext = path.extname(displayName).toLowerCase()
+      mediaType = extToMime[ext]
+    }
+    if (!mediaType || !(mediaType in mimeToExt)) {
+      throw new Error('仅支持 PNG、JPEG、WEBP、GIF 格式的图片素材')
+    }
+    if (rawBuf.length === 0) {
+      throw new Error('图片内容为空')
+    }
+    if (rawBuf.length > MAX_BYTES) {
+      throw new Error('单张图片不能超过 12 MB')
+    }
+
+    const id = `img_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+    const ext = mimeToExt[mediaType]
+    if (!path.extname(displayName)) {
+      displayName = `${displayName}${ext}`
+    }
+
+    fs.mkdirSync(this.attachmentsDir, { recursive: true })
+    const destPath = path.join(this.attachmentsDir, `${id}${ext}`)
+    fs.writeFileSync(destPath, rawBuf)
+
+    let width = input.width
+    let height = input.height
+    let previewDataUrl: string | undefined
+
+    try {
+      if (process.versions.electron) {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { nativeImage } = require('electron') as typeof import('electron')
+        const img = nativeImage?.createFromBuffer?.(rawBuf)
+        if (img && !img.isEmpty()) {
+          const size = img.getSize()
+          width = width ?? size.width
+          height = height ?? size.height
+          const resized =
+            size.width > 360 || size.height > 360
+              ? img.resize(size.width >= size.height ? { width: 360 } : { height: 360 })
+              : img
+          previewDataUrl =
+            mediaType === 'image/png' || mediaType === 'image/webp' || mediaType === 'image/gif'
+              ? resized.toDataURL()
+              : `data:image/jpeg;base64,${resized.toJPEG(82).toString('base64')}`
+        }
+      }
+    } catch {
+      // Fall back below outside Electron runtime
+    }
+
+    if (!previewDataUrl && rawBuf.length <= 320 * 1024) {
+      previewDataUrl = `data:${mediaType};base64,${rawBuf.toString('base64')}`
+    }
+
+    return {
+      id,
+      name: displayName,
+      mediaType,
+      bytes: rawBuf.length,
+      width,
+      height,
+      localPath: destPath,
+      ...(previewDataUrl ? { previewDataUrl } : {})
+    }
+  }
+
+  readImageAttachmentDataUrl(localPath: string): string | null {
+    if (!localPath) return null
+    const resolved = path.resolve(localPath)
+    const rootResolved = path.resolve(this.attachmentsDir)
+    if (!resolved.toLowerCase().startsWith(rootResolved.toLowerCase() + path.sep)) {
+      return null
+    }
+    if (!fs.existsSync(resolved)) return null
+    const ext = path.extname(resolved).toLowerCase()
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.gif'
+            ? 'image/gif'
+            : 'image/jpeg'
+    const buf = fs.readFileSync(resolved)
+    return `data:${mime};base64,${buf.toString('base64')}`
   }
 
   // --- AppData Storage Report & Selective Deletion ---

@@ -8,7 +8,7 @@ export interface MappedReasoning {
 export function mapReasoningLevel(backendId: string, level: ReasoningLevel, model?: string): MappedReasoning {
   if (backendId.startsWith('agy')) {
     if (level === 'off') return { nativeValue: 'low', mappedNote: 'AGY 最低支持 low 档，已自动映射为 low' }
-    if (level === 'max') return { nativeValue: 'xhigh', mappedNote: 'AGY 极限推理自动映射为 xhigh' }
+    if (level === 'max') return { nativeValue: 'xhigh', mappedNote: 'AGY 最高支持 xhigh 档，已自动映射为 xhigh' }
     return { nativeValue: level }
   }
 
@@ -18,18 +18,27 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 'low',
       medium: 'medium',
       high: 'high',
-      max: 'xhigh'
+      xhigh: 'xhigh',
+      max: 'max'
     }
     const mapped = table[level]
     return {
       nativeValue: mapped,
-      mappedNote: level === 'off' ? 'Codex 映射为 low' : level === 'max' ? 'Codex 映射为 xhigh' : undefined
+      mappedNote: level === 'off' ? 'Codex 映射为 low' : undefined
     }
   }
 
   if (backendId.startsWith('dsh')) {
+    const table: Record<ReasoningLevel, string> = {
+      off: 'off',
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'high',
+      max: 'max'
+    }
     return {
-      nativeValue: level,
+      nativeValue: table[level],
       mappedNote: level === 'off' ? 'DSH 默认按基础推理执行' : undefined
     }
   }
@@ -40,11 +49,12 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 'low',
       medium: 'medium',
       high: 'high',
+      xhigh: 'high',
       max: 'high'
     }
     return {
       nativeValue: table[level],
-      mappedNote: level === 'max' ? 'Qoder 最高思考映射为 high' : undefined
+      mappedNote: level === 'max' || level === 'xhigh' ? 'Qoder 最高思考映射为 high' : undefined
     }
   }
 
@@ -54,6 +64,7 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 'low',
       medium: 'medium',
       high: 'high',
+      xhigh: 'max',
       max: 'max'
     }
     return { nativeValue: table[level] }
@@ -63,28 +74,42 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
     if (level === 'off') {
       return { nativeValue: { thinking: { type: 'disabled' } } }
     }
-    const effort = level === 'max' ? 'high' : level
+    const effort = level === 'xhigh' || level === 'max' ? 'high' : level
     return { nativeValue: { thinking: { type: 'enabled' }, reasoning_effort: effort } }
   }
 
   if (backendId.includes('deepseek')) {
+    const m = (model || '').trim()
+    if (m && /flash|v4|pro/i.test(m)) {
+      if (level === 'off') {
+        return { nativeValue: { thinking: { type: 'disabled' } } }
+      }
+      return {
+        nativeValue: {
+          thinking: { type: 'enabled' },
+          reasoning_effort: level === 'xhigh' || level === 'max' ? 'high' : level
+        },
+        mappedNote: '已启用 DeepSeek 深度推理模式'
+      }
+    }
     if (level === 'off') {
-      return { nativeValue: 'deepseek-flash', mappedNote: '关闭深度思考，自动选用 deepseek-flash' }
+      return { nativeValue: 'deepseek-chat', mappedNote: '关闭深度思考，自动选用 deepseek-chat' }
     }
     return {
-      nativeValue: model?.includes('v4-pro') ? model : 'deepseek-v4-pro',
-      mappedNote: '已启用 DeepSeek V4 Pro 深度推理模式'
+      nativeValue: m && /reasoner|r1/i.test(m) ? m : 'deepseek-reasoner',
+      mappedNote: '已启用 DeepSeek 深度推理模式'
     }
   }
 
   if (backendId.includes('openai')) {
     if (level === 'off') return { nativeValue: 'none' }
     const map: Record<ReasoningLevel, string> = {
-      off: 'low',
+      off: 'none',
       low: 'low',
       medium: 'medium',
       high: 'high',
-      max: 'high'
+      xhigh: 'xhigh',
+      max: 'max'
     }
     return { nativeValue: map[level] }
   }
@@ -96,6 +121,7 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 2048,
       medium: 8192,
       high: 16384,
+      xhigh: 24576,
       max: 32000
     }
     return { nativeValue: { type: 'enabled', budgetTokens: budgets[level] } }
@@ -107,7 +133,8 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 2048,
       medium: 8192,
       high: 16384,
-      max: 24576
+      xhigh: 24576,
+      max: 32768
     }
     return { nativeValue: { thinkingBudget: budgets[level] } }
   }
@@ -119,9 +146,78 @@ export function mapReasoningLevel(backendId: string, level: ReasoningLevel, mode
       low: 2048,
       medium: 8192,
       high: 16384,
+      xhigh: 24576,
       max: 32000
     }
     return { nativeValue: { enable_thinking: true, thinking_budget: budgets[level] } }
+  }
+
+  if (backendId.includes('zhipu') || backendId.includes('glm')) {
+    const isForcedThinking = Boolean(model && /glm-5\.[34]/i.test(model))
+    if (level === 'off' && !isForcedThinking) {
+      return { nativeValue: { thinking: { type: 'disabled' } } }
+    }
+    const effort =
+      level === 'off' || level === 'low'
+        ? 'low'
+        : level === 'xhigh' || level === 'max'
+          ? 'max'
+          : 'high'
+    return {
+      nativeValue: { thinking: { type: 'enabled' }, reasoning_effort: effort },
+      mappedNote:
+        isForcedThinking && level === 'off'
+          ? 'GLM-5.3/5.4 默认强制开启思考，已自动映射为 low 档'
+          : undefined
+    }
+  }
+
+  if (backendId.includes('kimi') || backendId.includes('moonshot')) {
+    if (level === 'off') {
+      return { nativeValue: { thinking: { type: 'disabled' } } }
+    }
+    const effort = level === 'xhigh' || level === 'max' ? 'high' : level
+    return { nativeValue: { thinking: { type: 'enabled' }, reasoning_effort: effort } }
+  }
+
+  if (backendId.includes('minimax')) {
+    if (level === 'off') {
+      return { nativeValue: { thinking: { type: 'disabled' } } }
+    }
+    return { nativeValue: { thinking: { type: 'enabled' }, reasoning_split: true } }
+  }
+
+  if (backendId.includes('spark')) {
+    if (level === 'off') {
+      return { nativeValue: { enable_thinking: false } }
+    }
+    const isX25 = Boolean(model && /spark-x2\.5/i.test(model))
+    if (isX25 && level !== 'low') {
+      return { nativeValue: { enable_thinking: true } }
+    }
+    const effort = level === 'low' || level === 'medium' ? 'low' : 'high'
+    return {
+      nativeValue: { enable_thinking: true, reasoning_effort: effort },
+      mappedNote:
+        level === 'medium'
+          ? 'Spark-X2.6 支持 off / low / high 三档推理，已自动映射为 low'
+          : undefined
+    }
+  }
+
+  if (backendId.includes('openrouter')) {
+    if (level === 'off') {
+      return { nativeValue: { reasoning: { exclude: true } } }
+    }
+    const effort = level === 'xhigh' || level === 'max' ? 'high' : level
+    return { nativeValue: { reasoning: { effort } } }
+  }
+
+  if (backendId.includes('siliconflow') || backendId.includes('ollama')) {
+    if (level === 'off') {
+      return { nativeValue: { enable_thinking: false } }
+    }
+    return { nativeValue: { enable_thinking: true } }
   }
 
   return { nativeValue: level }

@@ -180,7 +180,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
             <span className="text-sm font-semibold text-text-primary">主控对话</span>
           </div>
           <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${
               isGenerating || reviewBusy
                 ? 'bg-accent-soft text-accent'
                 : 'border border-border bg-surface-raised text-text-secondary'
@@ -210,7 +210,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
           >
             批注{' '}
             {unresolvedCount > 0 && (
-              <span className="ml-0.5 rounded-full bg-accent px-1.5 text-[10px] text-on-accent">{unresolvedCount}</span>
+              <span className="ml-0.5 rounded-full bg-accent px-1.5 text-[0.75rem] text-on-accent">{unresolvedCount}</span>
             )}
           </button>
           <button
@@ -220,7 +220,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               rightTab === 'lint' ? 'bg-accent-soft text-accent' : 'text-text-secondary hover:text-text-primary'
             }`}
           >
-            审查 {reviewHistory.length > 0 && <span className="ml-0.5 text-[10px] opacity-75">({reviewHistory.length})</span>}
+            审查 {reviewHistory.length > 0 && <span className="ml-0.5 text-[0.75rem] opacity-75">({reviewHistory.length})</span>}
           </button>
         </div>
       </div>
@@ -235,7 +235,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               className="flex w-full items-center justify-between font-medium text-text-primary"
             >
               <span className="truncate">{preComposedPrompt?.taskTitle ?? '当前装载参考切片'}</span>
-              <span className="flex items-center gap-1.5 text-[10px] text-text-muted">
+              <span className="flex items-center gap-1.5 text-[0.75rem] text-text-muted">
                 <span>~{totalTokens.toLocaleString()} tokens</span>
                 {taskExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
               </span>
@@ -248,7 +248,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     type="button"
                     title={`${c.reason}（约 ${c.tokens} tokens）`}
                     onClick={() => toggleContextSlice(c.id)}
-                    className={`rounded-md border px-1.5 py-0.5 text-[10px] transition ${
+                    className={`rounded-md border px-1.5 py-0.5 text-[0.75rem] transition ${
                       c.enabled
                         ? 'border-accent/40 bg-accent-soft/70 text-accent'
                         : 'border-border bg-surface text-text-muted line-through'
@@ -273,7 +273,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                 }`}
               >
                 {msg.thinking && (
-                  <details className="mb-2 rounded-lg border border-border/70 bg-surface p-2 text-[11px] text-text-secondary">
+                  <details className="mb-2 rounded-lg border border-border/70 bg-surface p-2 text-xs text-text-secondary">
                     <summary className="cursor-pointer font-medium">思考过程摘要</summary>
                     <pre className="mt-1 whitespace-pre-wrap font-sans">{msg.thinking}</pre>
                   </details>
@@ -284,12 +284,12 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
 
                 {msg.kind === 'plan-proposal' && !msg.actionExecuted && (
                   <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-                    <span className="text-[11px] text-text-muted">确认思路后由主控派发执行</span>
+                    <span className="text-xs text-text-muted">确认思路后由主控派发执行</span>
                     <button
                       type="button"
                       disabled={isGenerating}
                       onClick={() => void onExecutePlanMessage(msg)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-45"
+                      className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-45"
                     >
                       <Play className="h-3 w-3" />
                       按需执行
@@ -305,7 +305,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                           key={m}
                           type="button"
                           onClick={() => setInlineAskMode(m)}
-                          className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                          className={`rounded-lg border px-2 py-1 text-xs font-medium transition ${
                             inlineAskMode === m
                               ? 'border-accent bg-accent text-on-accent'
                               : 'border-border bg-surface text-text-primary hover:border-accent/40'
@@ -316,7 +316,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       ))}
                     </div>
                     {inlineAskMode === 'advanced' && (
-                      <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                      <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                         <span>高级审查：该模式下会消耗大量token额度</span>
                       </div>
@@ -325,7 +325,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       type="button"
                       disabled={isGenerating}
                       onClick={() => void onConfirmReviewModeAsk(msg, inlineAskMode)}
-                      className="w-full rounded-lg bg-accent px-3 py-1.5 text-[11px] font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-45"
+                      className="w-full rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-45"
                     >
                       确认采用此方式并开始
                     </button>
@@ -337,7 +337,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => onApplyTextAsDiff(msg.content, '应用 AI 生成内容对比')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
+                      className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent hover:text-on-accent"
                     >
                       <GitCompare className="h-3 w-3" />
                       应用为修订对比
@@ -354,12 +354,12 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowThinking((s) => !s)}
-                      className="text-[11px] font-medium text-accent underline"
+                      className="text-xs font-medium text-accent underline"
                     >
                       {showThinking ? '收起思考过程' : '查看思考过程'}
                     </button>
                     {showThinking && (
-                      <pre className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap rounded bg-surface p-2 text-[11px] text-text-secondary">
+                      <pre className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap rounded bg-surface p-2 text-xs text-text-secondary">
                         {streamingThinking}
                       </pre>
                     )}
@@ -378,14 +378,14 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               <button
                 type="button"
                 onClick={() => void onSendPrompt('请紧接当前章节末尾与大纲节点，续写下一章完整纯净正文。')}
-                className="rounded-lg border border-border bg-surface px-2 py-1 text-[11px] text-text-secondary hover:border-accent/50 hover:text-accent"
+                className="rounded-lg border border-border bg-surface px-2 py-1 text-xs text-text-secondary hover:border-accent/50 hover:text-accent"
               >
                 续写下一章
               </button>
               <button
                 type="button"
                 onClick={() => void onRunLint()}
-                className="rounded-lg border border-border bg-surface px-2 py-1 text-[11px] text-text-secondary hover:border-accent/50 hover:text-accent"
+                className="rounded-lg border border-border bg-surface px-2 py-1 text-xs text-text-secondary hover:border-accent/50 hover:text-accent"
               >
                 快速体检
               </button>
@@ -406,7 +406,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   })
                   toast.success(`已将《${activeProject.title}》派发至工作区`)
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/60 px-2 py-1 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
+                className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent-soft/60 px-2 py-1 text-xs font-medium text-accent hover:bg-accent hover:text-on-accent"
               >
                 <Workflow className="h-3 w-3" />
                 派发至工作区
@@ -453,7 +453,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   type="button"
                   onClick={() => void togglePermission()}
                   title="安全协作模式：AI 修改先出红绿 Diff；自动写入模式：AI 直接修改并先存快照"
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-text-secondary hover:bg-surface-raised"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-text-secondary hover:bg-surface-raised"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-success" />
                   <span>{config?.permissionMode === 'auto-write' ? '自动写入' : '安全 Diff 审阅'}</span>
@@ -520,7 +520,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   }`}
                 >
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[0.75rem] font-semibold text-accent">
                       {ann.category === 'logic'
                         ? '逻辑冲突'
                         : ann.category === 'plot'
@@ -533,7 +533,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleResolveAnn(ann.id, !ann.resolved)}
-                        className="rounded px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-surface"
+                        className="rounded px-1.5 py-0.5 text-[0.75rem] text-text-secondary hover:bg-surface"
                       >
                         {ann.resolved ? '重开' : '标记已解决'}
                       </button>
@@ -546,13 +546,13 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div className="mb-1.5 truncate rounded bg-surface px-2 py-1 text-[11px] text-text-muted">
+                  <div className="mb-1.5 truncate rounded bg-surface px-2 py-1 text-xs text-text-muted">
                     “{ann.quote}”
                   </div>
                   <p className="leading-relaxed text-text-primary">{ann.body}</p>
 
                   {ann.replies.map((rep) => (
-                    <div key={rep.id} className="mt-1.5 rounded-lg bg-surface px-2 py-1 text-[11px] text-text-secondary">
+                    <div key={rep.id} className="mt-1.5 rounded-lg bg-surface px-2 py-1 text-xs text-text-secondary">
                       <span className="font-medium">{rep.author}：</span>
                       {rep.body}
                     </div>
@@ -565,12 +565,12 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                         value={replyText}
                         onChange={(e) => setReplyText(e.target.value)}
                         placeholder="回复批注..."
-                        className="flex-1 rounded border border-border bg-surface px-2 py-1 text-[11px] outline-none"
+                        className="flex-1 rounded border border-border bg-surface px-2 py-1 text-xs outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => void handleReplySubmit(ann.id)}
-                        className="rounded bg-accent px-2 py-1 text-[11px] text-on-accent"
+                        className="rounded bg-accent px-2 py-1 text-xs text-on-accent"
                       >
                         回复
                       </button>
@@ -580,7 +580,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => setReplyTargetId(ann.id)}
-                        className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-primary"
+                        className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-text-primary"
                       >
                         <MessageSquare className="h-3 w-3" />
                         回复
@@ -588,7 +588,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => void onDispatchAnnotation(ann)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
+                        className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent hover:text-on-accent"
                       >
                         <Sparkles className="h-3 w-3" />
                         发给 AI 修改
@@ -613,7 +613,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   <Wand2 className="h-3.5 w-3.5" />
                   按批注进行修改 {unresolvedCount > 0 ? `(${unresolvedCount})` : ''}
                 </button>
-                <label className="flex cursor-pointer items-center gap-2 px-1 text-[11px] text-text-secondary">
+                <label className="flex cursor-pointer items-center gap-2 px-1 text-xs text-text-secondary">
                   <input
                     type="checkbox"
                     checked={reviewAfterAnnotation}
@@ -645,8 +645,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
             {/* Active Review Mode Strip */}
             <div className="rounded-xl border border-border bg-surface-raised p-2.5 space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-text-secondary">当前审查方式</span>
-                <span className="text-[11px] font-semibold text-accent">
+                <span className="text-xs font-semibold text-text-secondary">当前审查方式</span>
+                <span className="text-xs font-semibold text-accent">
                   {reviewMode === 'self' ? '自审' : reviewMode === 'single' ? '单独审查' : '高级审查'}
                 </span>
               </div>
@@ -656,7 +656,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     key={m}
                     type="button"
                     onClick={() => setReviewMode(m, true)}
-                    className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                    className={`rounded-lg border px-2 py-1 text-xs font-medium transition ${
                       reviewMode === m
                         ? 'border-accent bg-accent text-on-accent'
                         : 'border-border bg-surface text-text-primary hover:border-accent/40'
@@ -667,7 +667,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                 ))}
               </div>
               {reviewMode === 'advanced' && (
-                <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/12 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                   <span>高级审查：该模式下会消耗大量token额度</span>
                 </div>
@@ -679,7 +679,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               <button
                 type="button"
                 onClick={() => void onRunLint()}
-                className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-[11px] text-text-secondary hover:border-accent hover:text-accent"
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-xs text-text-secondary hover:border-accent hover:text-accent"
               >
                 <Play className="h-3 w-3" />
                 快速体检
@@ -690,7 +690,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                 type="button"
                 disabled={reviewBusy || !activeTabRelPath}
                 onClick={() => void triggerChapterReview()}
-                className="inline-flex items-center justify-center gap-1 rounded-xl bg-accent-soft px-2.5 py-1.5 text-[11px] font-semibold text-accent hover:bg-accent hover:text-on-accent disabled:opacity-45"
+                className="inline-flex items-center justify-center gap-1 rounded-xl bg-accent-soft px-2.5 py-1.5 text-xs font-semibold text-accent hover:bg-accent hover:text-on-accent disabled:opacity-45"
               >
                 <BookCheck className="h-3.5 w-3.5" />
                 审查本章
@@ -699,7 +699,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                 type="button"
                 disabled={reviewBusy}
                 onClick={() => setFullBookModalOpen(true)}
-                className="inline-flex items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2.5 py-1.5 text-[11px] font-semibold text-white shadow-sm disabled:opacity-45"
+                className="inline-flex items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm disabled:opacity-45"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${reviewBusy ? 'animate-spin' : ''}`} />
                 再次运行全文审查
@@ -725,7 +725,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       <span className="truncate font-semibold text-text-primary">{entry.targetLabel}</span>
                     </div>
                     <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[0.75rem] font-semibold ${
                         entry.verdict === 'PASS'
                           ? 'bg-success-soft text-success'
                           : entry.verdict === 'WARN'
@@ -737,7 +737,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-text-muted">
+                  <div className="flex flex-wrap items-center gap-2 text-[0.75rem] text-text-muted">
                     <span>{new Date(entry.createdAt).toLocaleString()}</span>
                     <span>·</span>
                     <span>
@@ -758,9 +758,9 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   {entry.issues.length > 0 && (
                     <ul className="space-y-1 rounded-lg bg-surface p-2">
                       {entry.issues.map((iss, idx) => (
-                        <li key={idx} className="flex items-start gap-1.5 text-[11px] text-text-secondary">
+                        <li key={idx} className="flex items-start gap-1.5 text-xs text-text-secondary">
                           <span
-                            className={`mt-0.5 shrink-0 rounded px-1 py-0.2 text-[9px] font-semibold ${
+                            className={`mt-0.5 shrink-0 rounded px-1 py-0.5 text-[0.72rem] font-semibold ${
                               iss.severity === 'error'
                                 ? 'bg-danger-soft text-danger'
                                 : iss.severity === 'warn'
@@ -781,7 +781,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => handleApplyReviewToFix(entry)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent hover:bg-accent hover:text-on-accent"
+                        className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent hover:text-on-accent"
                       >
                         <Wand2 className="h-3 w-3" />
                         按此报告交 AI 修订

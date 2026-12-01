@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { BookOpen, Home, Moon, Radar, Search, Settings, Workflow, X } from 'lucide-react'
+import { BookOpen, Home, Moon, Search, Settings, Workflow, X } from 'lucide-react'
 import { useStudioStore } from '../../store/useStudioStore'
 
 interface CommandPaletteProps {
@@ -22,7 +22,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, o
     { id: 'nav-home', label: '前往：创作大厅', icon: Home, run: () => setPage('home') },
     { id: 'nav-projects', label: '前往：我的作品书架', icon: BookOpen, run: () => setPage('projects') },
     { id: 'nav-swarm', label: '前往：并发队列中心', icon: Workflow, run: () => setPage('swarm') },
-    { id: 'nav-radar', label: '前往：市场扫榜雷达', icon: Radar, run: () => setPage('radar') },
     { id: 'nav-settings', label: '前往：设置与更新', icon: Settings, run: () => setPage('settings') },
     {
       id: 'toggle-theme',
@@ -84,7 +83,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, o
 
           {filteredProjects.length > 0 && (
             <div className="mt-2 border-t border-border pt-2">
-              <div className="px-3 py-1 text-[10px] font-semibold text-text-muted">快速打开作品</div>
+              <div className="px-3 py-1 text-[0.75rem] font-semibold text-text-muted">快速打开作品</div>
               {filteredProjects.map((p) => (
                 <button
                   key={p.id}
@@ -96,7 +95,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose, o
                   className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-text-primary hover:bg-accent-soft hover:text-accent"
                 >
                   <span className="font-medium">{p.title}</span>
-                  <span className="text-[10px] text-text-muted">{p.chapterCount} 篇</span>
+                  <span className="text-[0.75rem] text-text-muted">{p.chapterCount} 篇</span>
                 </button>
               ))}
             </div>

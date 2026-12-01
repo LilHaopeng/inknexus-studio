@@ -34,7 +34,7 @@
       "id": "workbuddy-cn-cli",
       "name": "WorkBuddy 国内版",
       "kind": "cli",
-      "executablePath": "C:\\Users\\YourName\\AppData\\Local\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-lite-wb.mjs",
+      "executablePath": "%LOCALAPPDATA%\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-lite-wb.mjs",
       "models": [
         "auto",
         "glm-5.3",

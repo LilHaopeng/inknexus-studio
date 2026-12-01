@@ -1,10 +1,20 @@
-import type { AgentSelection, PermissionMode, ReasoningLevel, StreamChunkEvent } from '@shared/types'
+import type {
+  AgentSelection,
+  ChatImageAttachment,
+  ChatToolLogItem,
+  PermissionMode,
+  ReasoningLevel,
+  StreamChunkEvent
+} from '@shared/types'
 
 export interface AgentExecutionRequest {
   requestId: string
   selection: AgentSelection
   systemPrompt: string
   userPrompt: string
+  imageAttachments?: ChatImageAttachment[]
+  pureDialogue?: boolean
+  webSearchEnabled?: boolean
   projectRoot: string
   targetRelPath?: string
   permissionMode: PermissionMode
@@ -17,6 +27,8 @@ export interface AgentExecutionResult {
   fullText: string
   thinkingText: string
   sessionId?: string
+  toolLogs?: ChatToolLogItem[]
+  durationMs?: number
 }
 
 export interface AgentRunner {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile clean novel chapter Markdown files into a book- or screen-styled DOCX."""
+"""Compile clean novel chapter Markdown files into a book- or screen-styled DOCX (and optional clean TXT)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,10 @@ CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 EN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 SCENE_BREAK_RE = re.compile(r"^\s*(?:\*\s*\*\s*\*|-{3,}|⸻|✦\s*✦\s*✦)\s*$")
 WORKBENCH_TOKEN_RE = re.compile(
-    r"\b(?:RULE|INST|FAC|CON|SEED|WS|WCR|ARC|SEQ|EVT|CH|LOOP|WLOOP|CR)-\d{3}\b"
-    r"|\[(?:待确认|待补充)\]|\{\{[^{}\n]+\}\}"
+    r"(?<![A-Za-z0-9_])(?:RULE|INST|FAC|HIST|CON|SEED|WS|WCR|REG|CHAR|ARC|SEQ|EVT|CH|LOOP|WLOOP|CR|F|T|S)-\d{2,3}(?![A-Za-z0-9_-])"
+    r"|@(?:CHAR|LOC|PROP|VOICE)-\d{2,3}\b"
+    r"|\[(?:待确认|待补充|待填|待试写确认后填入)[^\]\n]*\]"
+    r"|\{\{[^{}\n]+\}\}"
 )
 EXCLUDED_STEMS = {"写作状态", "00_文风与声口卡", "readme", "license"}
 
@@ -26,6 +28,10 @@ PAGE_SIZES_MM: dict[str, tuple[float, float, tuple[float, float, float, float]]]
     "b5": (176.0, 250.0, (22.0, 20.0, 23.0, 23.0)),
     "a5": (148.0, 210.0, (18.0, 17.0, 19.0, 19.0)),
 }
+
+
+def natural_sort_key(text: str) -> list[int | str]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
 
 
 def detect_lang(text: str, requested: str = "auto") -> str:
@@ -44,7 +50,7 @@ def discover_chapters(chapters_dir: Path) -> list[Path]:
     if not chapters_dir.is_dir():
         raise ValueError(f"Chapters directory does not exist: {chapters_dir}")
     candidates: list[Path] = []
-    for path in sorted(chapters_dir.glob("*.md")):
+    for path in sorted(chapters_dir.glob("*.md"), key=lambda p: natural_sort_key(p.name)):
         stem_lower = path.stem.lower()
         if stem_lower in EXCLUDED_STEMS or stem_lower.startswith("00_"):
             continue
@@ -55,36 +61,27 @@ def discover_chapters(chapters_dir: Path) -> list[Path]:
 
 
 def parse_chapter(path: Path, default_index: int) -> tuple[str, list[tuple[str, str]]]:
-    raw = path.read_text(encoding="utf-8-sig")
+    """Treat each non-empty body line as its own paragraph (consistent with Chinese prose authoring)."""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
     lines = raw.splitlines()
     chapter_title = ""
     blocks: list[tuple[str, str]] = []
-    para_buf: list[str] = []
-
-    def flush_para() -> None:
-        if para_buf:
-            blocks.append(("paragraph", " ".join(para_buf)))
-            para_buf.clear()
 
     for line in lines:
         s = line.strip()
         if not s:
-            flush_para()
             continue
-        if not chapter_title and not blocks and not para_buf and s.startswith("# "):
+        if not chapter_title and not blocks and s.startswith("# "):
             chapter_title = re.sub(r"\s+#+\s*$", "", s[2:]).strip()
             continue
         if SCENE_BREAK_RE.match(s):
-            flush_para()
             blocks.append(("scene_break", "* * *"))
             continue
         if re.match(r"^#{2,6}\s+", s):
-            flush_para()
             sub = re.sub(r"^#{2,6}\s+|\s+#+\s*$", "", s).strip()
             blocks.append(("subheading", sub))
             continue
-        para_buf.append(s)
-    flush_para()
+        blocks.append(("paragraph", s))
 
     if not chapter_title:
         chapter_title = path.stem.replace("_", " ") or f"Chapter {default_index}"
@@ -100,6 +97,24 @@ def set_style_fonts(style: Any, ascii_font: str, east_asia_font: str, qn: Any) -
     rfonts.set(qn("w:hAnsi"), ascii_font)
     rfonts.set(qn("w:cs"), ascii_font)
     rfonts.set(qn("w:eastAsia"), east_asia_font)
+
+
+def set_run_fonts(run: Any, ascii_font: str, east_asia_font: str, qn: Any) -> None:
+    """Apply explicit font slots to a single run without mutating shared paragraph styles."""
+    run.font.name = ascii_font
+    rfonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+    for slot in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme", "csTheme"):
+        rfonts.attrib.pop(qn("w:" + slot), None)
+    rfonts.set(qn("w:ascii"), ascii_font)
+    rfonts.set(qn("w:hAnsi"), ascii_font)
+    rfonts.set(qn("w:cs"), ascii_font)
+    rfonts.set(qn("w:eastAsia"), east_asia_font)
+
+
+def strip_inline_markdown(text: str) -> str:
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    return text
 
 
 def add_inline_runs(paragraph: Any, text: str) -> None:
@@ -134,6 +149,26 @@ def add_page_number_field(paragraph: Any, OxmlElement: Any, qn: Any) -> None:
     run._r.append(fld_end)
 
 
+def write_clean_txt(
+    parsed_chapters: list[tuple[Path, str, list[tuple[str, str]]]],
+    out_txt: Path,
+    title: str,
+) -> None:
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    parts: list[str] = []
+    if len(parsed_chapters) > 1 and title:
+        parts.append(title)
+    for _, ch_title, blocks in parsed_chapters:
+        chapter_lines: list[str] = [ch_title]
+        for kind, b_text in blocks:
+            if kind == "scene_break":
+                chapter_lines.append("* * *")
+            else:
+                chapter_lines.append(strip_inline_markdown(b_text))
+        parts.append("\n\n".join(chapter_lines))
+    out_txt.write_text("\n\n\n".join(parts).rstrip() + "\n", encoding="utf-8", newline="\n")
+
+
 def build_prose_docx(
     chapter_paths: list[Path],
     out: Path,
@@ -144,6 +179,7 @@ def build_prose_docx(
     page_size: str = "a4",
     lang: str = "auto",
     allow_workbench_tokens: bool = False,
+    out_txt: Path | None = None,
 ) -> dict[str, Any]:
     try:
         from docx import Document
@@ -160,6 +196,8 @@ def build_prose_docx(
     resolved_sources = [p.resolve() for p in chapter_paths]
     if out.resolve() in resolved_sources:
         raise ValueError("Output path must not overwrite any source chapter file.")
+    if out_txt is not None and out_txt.resolve() in resolved_sources:
+        raise ValueError("Output TXT path must not overwrite any source chapter file.")
 
     parsed_chapters: list[tuple[Path, str, list[tuple[str, str]]]] = []
     combined_sample: list[str] = []
@@ -168,6 +206,9 @@ def build_prose_docx(
     for idx, ch_path in enumerate(chapter_paths, start=1):
         ch_title, blocks = parse_chapter(ch_path, idx)
         parsed_chapters.append((ch_path, ch_title, blocks))
+        if not allow_workbench_tokens:
+            for match in WORKBENCH_TOKEN_RE.finditer(ch_title):
+                leaks.append(f"{ch_path.name} (title): {match.group(0)}")
         for _, b_text in blocks:
             combined_sample.append(b_text)
             if not allow_workbench_tokens:
@@ -256,7 +297,7 @@ def build_prose_docx(
         r.font.size = Pt(9)
         r.font.color.rgb = muted_color
 
-    # Cover Page
+    # Cover Page (apply heading fonts to runs directly, never mutating Normal style)
     spacer = doc.add_paragraph()
     spacer.paragraph_format.space_before = Pt(96)
     cover_title = doc.add_paragraph()
@@ -267,7 +308,7 @@ def build_prose_docx(
     ct_run.bold = True
     ct_run.font.size = Pt(26)
     ct_run.font.color.rgb = title_color
-    set_style_fonts(cover_title.style, head_ascii, head_ea, qn)
+    set_run_fonts(ct_run, head_ascii, head_ea, qn)
 
     if not subtitle:
         if len(parsed_chapters) == 1:
@@ -285,6 +326,7 @@ def build_prose_docx(
     cs_run = cover_sub.add_run(subtitle)
     cs_run.font.size = Pt(12.5)
     cs_run.font.color.rgb = muted_color
+    set_run_fonts(cs_run, head_ascii, head_ea, qn)
 
     meta_parts = [p for p in (author.strip(), date.today().isoformat()) if p]
     cover_meta = doc.add_paragraph()
@@ -297,7 +339,7 @@ def build_prose_docx(
 
     # Chapters
     total_paragraphs = 0
-    for ch_idx, (_, ch_title, blocks) in enumerate(parsed_chapters):
+    for _, ch_title, blocks in parsed_chapters:
         hp = doc.add_paragraph(style="Heading 1")
         hp.paragraph_format.page_break_before = True
         hp.add_run(ch_title)
@@ -324,7 +366,6 @@ def build_prose_docx(
             else:
                 bp = doc.add_paragraph(style="Novel Body")
                 if preset == "book" and resolved_lang == "en" and prev_was_break:
-                    # Standard English book typography omits indent on first para after heading/break
                     bp.paragraph_format.first_line_indent = Pt(0)
                 add_inline_runs(bp, b_text)
                 total_paragraphs += 1
@@ -336,7 +377,7 @@ def build_prose_docx(
     doc.core_properties.subject = subtitle
     doc.save(out)
 
-    return {
+    result: dict[str, Any] = {
         "output": str(out.resolve()),
         "title": title,
         "language": resolved_lang,
@@ -347,16 +388,21 @@ def build_prose_docx(
         "cjk_chars": cjk_total,
         "en_words": en_total,
     }
+    if out_txt is not None:
+        write_clean_txt(parsed_chapters, out_txt, title)
+        result["output_txt"] = str(out_txt.resolve())
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="将单章或多章小说正文 Markdown 编译为书籍沉浸版（book）或屏幕轻读版（screen）DOCX。"
+        description="将单章或多章小说正文 Markdown 编译为书籍沉浸版（book）或屏幕轻读版（screen）DOCX，并支持纯净 TXT 同步导出。"
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--source", type=Path, help="Single chapter Markdown file")
     group.add_argument("--chapters-dir", type=Path, help="Directory of chapter Markdown files")
     parser.add_argument("--out", required=True, type=Path, help="Output .docx path")
+    parser.add_argument("--out-txt", type=Path, default=None, help="Optional clean plain-text (.txt) export path")
     parser.add_argument("--title", default="", help="Book title (defaults to first chapter or folder name)")
     parser.add_argument("--subtitle", default="", help="Optional cover subtitle")
     parser.add_argument("--author", default="", help="Optional author name on cover")
@@ -405,6 +451,7 @@ def main() -> int:
             page_size=args.page_size,
             lang=args.lang,
             allow_workbench_tokens=args.allow_workbench_tokens,
+            out_txt=args.out_txt,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

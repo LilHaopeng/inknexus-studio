@@ -118,7 +118,7 @@ export const DiffReviewOverlay: React.FC<DiffReviewOverlayProps> = ({
                   className="rounded px-1 line-through"
                   style={{ backgroundColor: 'var(--diff-remove-bg)', color: 'var(--diff-remove-text)' }}
                 >
-                  <span className="mr-1 text-[10px] font-sans opacity-75">[删除]</span>
+                  <span className="mr-1 text-[0.75rem] font-sans opacity-75">[删除]</span>
                   {h.original}
                 </del>
               )}
@@ -127,7 +127,7 @@ export const DiffReviewOverlay: React.FC<DiffReviewOverlayProps> = ({
                   className={`rounded px-1 no-underline ${accepted ? '' : 'opacity-40 line-through'}`}
                   style={{ backgroundColor: 'var(--diff-add-bg)', color: 'var(--diff-add-text)' }}
                 >
-                  <span className="mr-1 text-[10px] font-sans opacity-75">[新增]</span>
+                  <span className="mr-1 text-[0.75rem] font-sans opacity-75">[新增]</span>
                   {h.proposed}
                 </ins>
               )}
@@ -136,7 +136,7 @@ export const DiffReviewOverlay: React.FC<DiffReviewOverlayProps> = ({
                   type="button"
                   title="接受此处修改"
                   onClick={() => setDecisions((d) => ({ ...d, [h.id]: true }))}
-                  className={`rounded px-1 py-0.5 text-[10px] ${
+                  className={`rounded px-1 py-0.5 text-[0.75rem] ${
                     accepted ? 'bg-success text-white' : 'bg-surface text-text-muted hover:text-success'
                   }`}
                 >
@@ -146,7 +146,7 @@ export const DiffReviewOverlay: React.FC<DiffReviewOverlayProps> = ({
                   type="button"
                   title="保留原文（拒绝此处）"
                   onClick={() => setDecisions((d) => ({ ...d, [h.id]: false }))}
-                  className={`rounded px-1 py-0.5 text-[10px] ${
+                  className={`rounded px-1 py-0.5 text-[0.75rem] ${
                     !accepted ? 'bg-danger text-white' : 'bg-surface text-text-muted hover:text-danger'
                   }`}
                 >

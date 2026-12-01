@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Minimize2, Power, X } from 'lucide-react'
 
 interface CloseConfirmModalProps {
@@ -11,10 +11,19 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ open, onCa
   const [choice, setChoice] = useState<'minimize-to-tray' | 'exit'>('minimize-to-tray')
   const [remember, setRemember] = useState(false)
 
+  useEffect(() => {
+    if (open) {
+      setRemember(false)
+    }
+  }, [open])
+
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm">
+    <div
+      data-testid="close-confirm-modal"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
+    >
       <div className="w-full max-w-md rounded-2xl border border-border bg-surface p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <h3 className="text-base font-semibold text-text-primary">关闭窗口选项</h3>
@@ -49,7 +58,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ open, onCa
                 <Minimize2 className="h-3.5 w-3.5 text-accent" />
                 <span>最小化后台运行</span>
               </div>
-              <p className="mt-0.5 text-[11px] text-text-secondary">
+              <p className="mt-0.5 text-xs text-text-secondary">
                 隐藏到系统托盘，并发队列写作与审查任务继续在后台运行，点击托盘图标即可恢复。
               </p>
             </div>
@@ -74,7 +83,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ open, onCa
                 <Power className="h-3.5 w-3.5 text-danger" />
                 <span>直接关闭</span>
               </div>
-              <p className="mt-0.5 text-[11px] text-text-secondary">彻底退出墨枢 InkNexus Studio 进程。</p>
+              <p className="mt-0.5 text-xs text-text-secondary">彻底退出墨枢 InkNexus Studio 进程。</p>
             </div>
           </label>
         </div>
@@ -85,7 +94,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ open, onCa
             checked={remember}
             onChange={(e) => setRemember(e.target.checked)}
           />
-          <span>记住此选择（可在「设置 → 工作区与安全权限」中随时修改）</span>
+          <span>记住此选择（可在「设置 → 外观与工作区 → 关闭窗口行为」中随时修改）</span>
         </label>
 
         <div className="mt-5 flex justify-end gap-2">

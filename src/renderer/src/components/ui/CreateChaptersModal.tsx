@@ -54,7 +54,7 @@ export const CreateChaptersModal: React.FC<CreateChaptersModalProps> = ({
         <div className="space-y-3 text-xs">
           <div className="rounded-xl border border-border bg-surface-raised px-3 py-2 text-text-secondary">
             依据大纲：<strong className="text-text-primary">{cleanOutlineName}</strong>
-            <div className="mt-0.5 text-[11px] text-text-muted">
+            <div className="mt-0.5 text-xs text-text-muted">
               默认由主控指派单一作者连续执笔以保持文风与人物声口一致
             </div>
           </div>
@@ -70,7 +70,7 @@ export const CreateChaptersModal: React.FC<CreateChaptersModalProps> = ({
               }`}
             >
               <div>写指定章数</div>
-              <div className="mt-0.5 text-[10px] opacity-75">分段推进，随时审阅卡点</div>
+              <div className="mt-0.5 text-[0.75rem] opacity-75">分段推进，随时审阅卡点</div>
             </button>
             <button
               type="button"
@@ -82,7 +82,7 @@ export const CreateChaptersModal: React.FC<CreateChaptersModalProps> = ({
               }`}
             >
               <div>撰写全文</div>
-              <div className="mt-0.5 text-[10px] opacity-75">按大纲全卷顺序推进完本</div>
+              <div className="mt-0.5 text-[0.75rem] opacity-75">按大纲全卷顺序推进完本</div>
             </button>
           </div>
 
@@ -95,7 +95,7 @@ export const CreateChaptersModal: React.FC<CreateChaptersModalProps> = ({
                     key={n}
                     type="button"
                     onClick={() => setChapterCount(n)}
-                    className={`rounded-lg px-2 py-1 text-[11px] font-medium ${
+                    className={`rounded-lg px-2 py-1 text-xs font-medium ${
                       chapterCount === n ? 'bg-accent text-on-accent' : 'bg-surface text-text-secondary'
                     }`}
                   >
@@ -108,7 +108,7 @@ export const CreateChaptersModal: React.FC<CreateChaptersModalProps> = ({
                   max={200}
                   value={chapterCount}
                   onChange={(e) => setChapterCount(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-12 rounded-lg border border-border bg-surface px-1.5 py-1 text-center text-[11px] text-text-primary outline-none"
+                  className="w-12 rounded-lg border border-border bg-surface px-1.5 py-1 text-center text-xs text-text-primary outline-none"
                 />
               </div>
             </div>

@@ -3,7 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import os from 'os'
 import { spawn } from 'child_process'
-import type { AppUpdateInfo } from '@shared/types'
+import type { AppUpdateInfo, PendingAppUpdate } from '@shared/types'
 
 export const APP_GITHUB_OWNER = 'LilHaopeng'
 export const APP_GITHUB_REPO = 'inknexus-studio'
@@ -20,11 +20,66 @@ export function isNewerSemver(latest: string, current: string): boolean {
 }
 
 export class AppUpdaterService {
+  private readonly appDataRoot: string
+
+  constructor(appDataRoot?: string) {
+    this.appDataRoot =
+      appDataRoot ??
+      path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'InkNexusStudio')
+  }
+
   getCurrentVersion(): string {
     try {
-      return app.getVersion() || '1.0.2'
+      return app.getVersion() || '2.0.0'
     } catch {
-      return '1.0.2'
+      return '2.0.0'
+    }
+  }
+
+  private getUpdatesDir(): string {
+    return path.join(this.appDataRoot, 'updates')
+  }
+
+  private getPendingMetaPath(): string {
+    return path.join(this.appDataRoot, 'pending-update.json')
+  }
+
+  getPendingUpdate(): PendingAppUpdate | null {
+    const metaPath = this.getPendingMetaPath()
+    if (!fs.existsSync(metaPath)) return null
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as PendingAppUpdate
+      if (!parsed?.installerPath || !parsed?.version || !fs.existsSync(parsed.installerPath)) {
+        this.clearPendingUpdate()
+        return null
+      }
+      if (!isNewerSemver(parsed.version, this.getCurrentVersion())) {
+        this.clearPendingUpdate(true)
+        return null
+      }
+      return parsed
+    } catch {
+      this.clearPendingUpdate()
+      return null
+    }
+  }
+
+  clearPendingUpdate(removeFile = false): void {
+    const metaPath = this.getPendingMetaPath()
+    if (removeFile && fs.existsSync(metaPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as PendingAppUpdate
+        if (parsed?.installerPath && fs.existsSync(parsed.installerPath)) {
+          fs.unlinkSync(parsed.installerPath)
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    try {
+      if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath)
+    } catch {
+      // ignore
     }
   }
 
@@ -79,17 +134,24 @@ export class AppUpdaterService {
     }
   }
 
-  async downloadAndInstall(
-    downloadUrl: string,
-    assetName: string,
+  async downloadUpdate(
+    params: { version: string; downloadUrl: string; assetName: string },
     onProgress: (percent: number, label: string) => void
-  ): Promise<void> {
-    const updateDir = path.join(os.tmpdir(), 'InkNexusStudio-Updates')
+  ): Promise<PendingAppUpdate> {
+    const existing = this.getPendingUpdate()
+    if (existing && existing.version === params.version.replace(/^v/i, '')) {
+      onProgress(100, `v${existing.version} 安装包已就绪`)
+      return existing
+    }
+
+    const updateDir = this.getUpdatesDir()
     fs.mkdirSync(updateDir, { recursive: true })
-    const destExe = path.join(updateDir, assetName || 'InkNexus-Setup.exe')
+    const safeName = path.basename(params.assetName || 'InkNexus-Setup.exe')
+    const destExe = path.join(updateDir, safeName)
+    const partExe = `${destExe}.part`
 
     onProgress(5, '正在连接 GitHub Release 下载安装包...')
-    const res = await fetch(downloadUrl, { headers: { 'User-Agent': 'InkNexus-Studio-Updater' } })
+    const res = await fetch(params.downloadUrl, { headers: { 'User-Agent': 'InkNexus-Studio-Updater' } })
     if (!res.ok || !res.body) {
       throw new Error(`下载安装包失败（HTTP ${res.status}）`)
     }
@@ -107,28 +169,50 @@ export class AppUpdaterService {
       received += buf.length
       if (total > 0) {
         const pct = Math.min(95, Math.round((received / total) * 90) + 5)
-        onProgress(pct, `正在下载更新（${(received / 1024 / 1024).toFixed(1)} MB / ${(total / 1024 / 1024).toFixed(1)} MB）`)
+        onProgress(
+          pct,
+          `正在下载新版本 (${(received / 1024 / 1024).toFixed(1)} MB / ${(total / 1024 / 1024).toFixed(1)} MB)`
+        )
       }
     }
 
-    fs.writeFileSync(destExe, Buffer.concat(chunks))
-    onProgress(98, '下载完成，准备启动自动安装并重启...')
+    fs.writeFileSync(partExe, Buffer.concat(chunks))
+    if (fs.existsSync(destExe)) {
+      try {
+        fs.unlinkSync(destExe)
+      } catch {
+        // ignore overwrite lock
+      }
+    }
+    fs.renameSync(partExe, destExe)
 
-    const isPortable = /portable/i.test(destExe)
-    const currentExe = process.execPath
+    const pending: PendingAppUpdate = {
+      version: params.version.replace(/^v/i, ''),
+      installerPath: destExe,
+      assetName: safeName,
+      downloadedAt: Date.now()
+    }
+    fs.mkdirSync(this.appDataRoot, { recursive: true })
+    fs.writeFileSync(this.getPendingMetaPath(), JSON.stringify(pending, null, 2), 'utf8')
+    onProgress(100, `v${pending.version} 已下载完成，可点击重启安装或下次打开自动安装`)
+    return pending
+  }
+
+  private spawnSilentInstallerScript(pending: PendingAppUpdate, relaunchExe: string): void {
+    const updateDir = this.getUpdatesDir()
+    fs.mkdirSync(updateDir, { recursive: true })
     const batPath = path.join(updateDir, 'install_and_relaunch.cmd')
+    const metaPath = this.getPendingMetaPath()
+    const isPortable = /portable/i.test(pending.installerPath)
 
     const scriptLines = isPortable
-      ? [
-          '@echo off',
-          'timeout /t 2 /nobreak >nul',
-          `start "" "${destExe}"`
-        ]
+      ? ['@echo off', 'timeout /t 2 /nobreak >nul', `start "" "${pending.installerPath}"`]
       : [
           '@echo off',
           'timeout /t 2 /nobreak >nul',
-          `"${destExe}" /S`,
-          `if exist "${currentExe}" (start "" "${currentExe}")`
+          `"${pending.installerPath}" /S`,
+          `if exist "${metaPath}" del /f /q "${metaPath}" >nul 2>nul`,
+          `if exist "${relaunchExe}" (start "" "${relaunchExe}")`
         ]
 
     fs.writeFileSync(batPath, scriptLines.join('\r\n'), 'utf8')
@@ -138,7 +222,41 @@ export class AppUpdaterService {
       windowsHide: true
     })
     child.unref()
+  }
 
+  installPendingAndRelaunch(): boolean {
+    const pending = this.getPendingUpdate()
+    if (!pending) return false
+    this.spawnSilentInstallerScript(pending, process.execPath)
+    setTimeout(() => {
+      app.quit()
+    }, 450)
+    return true
+  }
+
+  applyPendingUpdateOnLaunchIfNeeded(): boolean {
+    const pending = this.getPendingUpdate()
+    if (!pending) return false
+    this.spawnSilentInstallerScript(pending, process.execPath)
+    return true
+  }
+
+  async downloadAndInstall(
+    downloadUrl: string,
+    assetName: string,
+    onProgress: (percent: number, label: string) => void,
+    versionHint?: string
+  ): Promise<void> {
+    const pending = await this.downloadUpdate(
+      {
+        version: versionHint || '99.0.0',
+        downloadUrl,
+        assetName
+      },
+      onProgress
+    )
+    onProgress(98, '下载完成，准备启动自动安装并重启...')
+    this.spawnSilentInstallerScript(pending, process.execPath)
     setTimeout(() => {
       app.quit()
     }, 600)

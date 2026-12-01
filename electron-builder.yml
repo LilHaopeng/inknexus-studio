@@ -31,4 +31,4 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: 墨枢 InkNexus Studio
+  shortcutName: Ink Nexus

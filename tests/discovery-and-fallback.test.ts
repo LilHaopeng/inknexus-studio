@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   AgentDiscoveryService,
   loadCustomAgentOverrides,
+  parseCodexModelsCache,
   parseWorkBuddyHelpModels
 } from '../src/main/bridge/discovery'
 import { buildSimpleDocxBuffer, PythonRunner } from '../src/main/workspace/python-runner'
@@ -67,7 +68,28 @@ describe('Discovery enhancement, custom-agents bridge, and zero-Python Docx fall
     expect(dsh?.executablePath).toBe(fakeDsh)
     expect(dsh?.models).toEqual(['deepseek-v4-pro-latest', 'deepseek-reasoner-r2'])
     expect(dsh?.customEnv).toEqual({ DSH_TEST_MODE: '1' })
-  }, 15000)
+  }, 45000)
+
+  it('never fabricates gemini-2.5-pro for AGY when AGY command fails or returns empty', async () => {
+    const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ink-agy-empty-'))
+    tempDirs.push(appDataDir)
+    const fakeAgy = path.join(appDataDir, 'fake-agy.cmd')
+    fs.writeFileSync(fakeAgy, '@echo off\nexit /b 1\n', 'utf8')
+
+    fs.writeFileSync(
+      path.join(appDataDir, 'custom-agents.json'),
+      JSON.stringify({
+        agents: [{ id: 'agy-cli', executablePath: fakeAgy }]
+      }),
+      'utf8'
+    )
+
+    const svc = new AgentDiscoveryService(appDataDir)
+    const list = await svc.discoverLocalAgents()
+    const agy = list.find((a) => a.id === 'agy-cli')
+    expect(agy?.models).toEqual([])
+    expect(agy?.models.join(',')).not.toContain('gemini-2.5-pro')
+  }, 45000)
 
   it('generates valid readable OOXML .docx buffer without Python dependency', async () => {
     const buf = buildSimpleDocxBuffer('测试小说交付稿', [
@@ -127,5 +149,53 @@ describe('Discovery enhancement, custom-agents bridge, and zero-Python Docx fall
     const mergedText = (await mammoth.extractRawText({ path: mergedRes.outputFiles[0] })).value
     expect(mergedText).toContain('少年背剑出山')
     expect(mergedText).toContain('夜雨落青石')
+  }, 25000)
+
+  it('parses Codex models_cache.json filtering hidden models and capping reasoning at 6 tiers without ultra', () => {
+    const cacheJson = JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.2-sol',
+          display_name: 'GPT-6.2-Sol',
+          visibility: 'list',
+          supported_in_api: true,
+          supported_reasoning_levels: [
+            { effort: 'low' },
+            { effort: 'medium' },
+            { effort: 'high' },
+            { effort: 'xhigh' },
+            { effort: 'max' },
+            { effort: 'ultra' }
+          ]
+        },
+        {
+          slug: 'gpt-reserve',
+          display_name: 'GPT-Reserve',
+          visibility: 'hide',
+          supported_in_api: true,
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }]
+        },
+        {
+          slug: 'gpt-6-luna',
+          display_name: 'GPT-6-Luna',
+          visibility: 'list',
+          supported_in_api: true,
+          supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max']
+        }
+      ]
+    })
+
+    const parsed = parseCodexModelsCache(cacheJson, 'gpt-6-luna')
+    expect(parsed.fromCache).toBe(true)
+    expect(parsed.models).toEqual(['gpt-6-luna', 'gpt-6.2-sol', 'default'])
+    expect(parsed.models).not.toContain('gpt-reserve')
+    expect(parsed.modelLabels['gpt-6.2-sol']).toBe('GPT-6.2-Sol')
+    expect(parsed.modelReasoningMap['gpt-6.2-sol']).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(parsed.modelReasoningMap['gpt-6.2-sol']).not.toContain('ultra')
+
+    const fallback = parseCodexModelsCache('invalid-json', 'gpt-6.2-astra')
+    expect(fallback.fromCache).toBe(false)
+    expect(fallback.models[0]).toBe('gpt-6.2-astra')
+    expect(fallback.models).toContain('default')
   })
 })

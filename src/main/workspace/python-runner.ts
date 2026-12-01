@@ -430,9 +430,12 @@ export class PythonRunner {
     category: 'world' | 'outline' | 'prose'
     relPaths: string[]
     mergeMode: 'merged' | 'separate'
+    outputDir?: string
   }): Promise<{ ok: boolean; outputFiles: string[]; outputDir: string; message: string }> {
     const resolvedRoot = path.resolve(params.projectRoot)
-    const deliveryDir = path.join(resolvedRoot, '交付')
+    const deliveryDir = params.outputDir?.trim()
+      ? path.resolve(params.outputDir.trim())
+      : path.join(resolvedRoot, '交付')
     fs.mkdirSync(deliveryDir, { recursive: true })
     const safeTitle = params.title.replace(/[\\/:*?"<>|]/g, '_') || '未命名作品'
 

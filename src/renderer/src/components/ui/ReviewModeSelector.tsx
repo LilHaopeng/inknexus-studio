@@ -41,7 +41,7 @@ export const ReviewModeSelector: React.FC<ReviewModeSelectorProps> = ({ value, o
     <div className="space-y-1.5">
       <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-text-secondary">审查机制</span>
-        <span className="text-[11px] text-text-muted">{current.label}</span>
+        <span className="text-xs text-text-muted">{current.label}</span>
       </div>
 
       <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-border bg-surface p-1">
@@ -74,13 +74,13 @@ export const ReviewModeSelector: React.FC<ReviewModeSelectorProps> = ({ value, o
       </div>
 
       {/* 简短模式说明 */}
-      <div className="rounded-lg border border-border/70 bg-surface-raised/70 px-2.5 py-1.5 text-[11px] leading-snug text-text-secondary">
+      <div className="rounded-lg border border-border/70 bg-surface-raised/70 px-2.5 py-1.5 text-xs leading-snug text-text-secondary">
         {current.shortDesc}
       </div>
 
       {/* 仅在选中「高级审查」时显示黄色感叹号高 Token 提醒 */}
       {value === 'advanced' && (
-        <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+        <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-500/15 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
           <span>
             <strong className="font-medium">高级审查：</strong>该模式下会消耗大量token额度

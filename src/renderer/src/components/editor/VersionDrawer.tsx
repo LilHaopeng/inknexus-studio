@@ -96,9 +96,9 @@ export const VersionDrawer: React.FC<VersionDrawerProps> = ({ open, onClose, onR
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-medium text-text-primary">{s.summary}</span>
-                    <span className="text-[10px] text-text-muted">{(s.sizeBytes / 1024).toFixed(1)} KB</span>
+                    <span className="text-[0.75rem] text-text-muted">{(s.sizeBytes / 1024).toFixed(1)} KB</span>
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-text-muted">
+                  <div className="mt-1 flex items-center justify-between text-xs text-text-muted">
                     <span>{new Date(s.createdAt).toLocaleString()}</span>
                     <button
                       type="button"

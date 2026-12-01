@@ -2,11 +2,13 @@ export type ThemeMode = 'aurora-light' | 'aurora-dark' | 'system'
 export type EditorReadTheme = 'default' | 'manuscript'
 export type EffectsMode = 'full' | 'reduced'
 export type CloseBehavior = 'ask' | 'minimize-to-tray' | 'exit'
+export type UiScaleMode = 'standard' | 'comfortable' | 'relaxed'
 
 export type CreationMode = 'long-novel' | 'short-webnovel' | 'drama-script'
 export type SubTemplateId =
   | 'long-standard'
   | 'long-deep'
+  | 'long-webnovel'
   | 'short-flash'
   | 'short-microdrama'
   | 'drama-ai-real'
@@ -33,17 +35,71 @@ export type CreationIntent =
   | 'audit-and-polish'
   | 'custom'
 
-export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'max'
+export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ReviewMode = 'self' | 'single' | 'advanced'
 export type PermissionMode = 'diff-review' | 'auto-write'
 
-export type SkillId =
+export type BuiltinSkillId =
   | 'story-world-architect'
   | 'story-outline-architect'
   | 'story-prose-writer'
   | 'webnovel-short-studio'
-  | 'webnovel-market-radar'
+  | 'webnovel-long-studio'
   | 'ai-drama-script-studio'
+
+export type SkillId = BuiltinSkillId | (string & {})
+
+export type WordCountToleranceMode =
+  | 'pm-10'
+  | 'pm-20'
+  | 'pm-custom'
+  | 'at-least'
+  | 'at-most'
+  | 'unlimited'
+
+export type DeliveryBatchMode = 'full-work' | 'custom-chapters'
+export type ChapterAllocationMode = 'auto' | 'by-chapter-count' | 'by-words-per-chapter'
+
+export interface DiscoveredApiModel {
+  id: string
+  label?: string
+  contextWindow?: number
+}
+
+export type BusySendMode = 'queue' | 'steer'
+export type WebSearchProviderId = 'auto' | 'tavily' | 'serper' | 'bocha'
+export type AppLocale = 'zh-CN' | 'zh-TW' | 'en-US'
+export type MilestoneStopAt = 'world' | 'outline' | 'full'
+
+export type WorkflowStepStatus = 'pending' | 'in_progress' | 'completed' | 'revise' | 'failed'
+
+export interface WorkflowStepRecord {
+  id: string
+  title: string
+  status: WorkflowStepStatus
+  ownerRole?: SwarmMemberRole
+  ownerName?: string
+  detail?: string
+  startedAt?: number
+  finishedAt?: number
+  durationMs?: number
+}
+
+export interface ChatToolLogItem {
+  id?: string
+  toolName: string
+  detail: string
+  status?: 'running' | 'done' | 'error'
+  startedAt?: number
+  finishedAt?: number
+}
+
+export interface WebSearchSettingsSummary {
+  provider: WebSearchProviderId
+  hasTavilyKey: boolean
+  hasSerperKey: boolean
+  hasBochaKey: boolean
+}
 
 export interface AppConfig {
   theme: ThemeMode
@@ -63,6 +119,16 @@ export interface AppConfig {
   wordGoalPerChapter: number
   maxSnapshotsPerFile: number
   closeBehavior: CloseBehavior
+  autoUpdate?: boolean
+  uiScale?: UiScaleMode
+  lastExportDir?: string
+  cliContextWindows?: Record<string, number>
+  modelReasoningOverrides?: Record<string, ReasoningLevel[]>
+  onboardingCompleted?: boolean
+  webSearchEnabled?: boolean
+  webSearchProvider?: WebSearchProviderId
+  busySendMode?: BusySendMode
+  locale?: AppLocale
 }
 
 export type ProjectCategory = 'long-novel' | 'short-webnovel' | 'drama-script' | 'unclassified'
@@ -184,9 +250,14 @@ export interface AgentBackendInfo {
   name: string
   description: string
   status: 'available' | 'not-installed' | 'error' | 'configured' | 'unconfigured'
+  authState?: 'authenticated' | 'needs-login' | 'unknown'
+  authHint?: string
+  loginCommand?: string
   executablePath?: string
   version?: string
   models: string[]
+  modelLabels?: Record<string, string>
+  modelReasoningMap?: Record<string, ReasoningLevel[]>
   supportedReasoning: ReasoningLevel[]
   supportsStreamingThinking: boolean
   errorMessage?: string
@@ -198,6 +269,7 @@ export interface AgentBackendInfo {
 export interface AgentBridgePaths {
   readmePath: string
   configPath: string
+  configDir: string
   installDir: string
 }
 
@@ -217,9 +289,12 @@ export interface ApiProviderPreset {
   baseUrl: string
   protocol: 'openai-compatible' | 'openai' | 'anthropic' | 'google' | 'deepseek'
   defaultModels: string[]
+  defaultSupportedReasoning?: ReasoningLevel[]
+  modelReasoningMap?: Record<string, ReasoningLevel[]>
   requiresEndpointId?: boolean
   thinkingSupport: 'toggle' | 'budget' | 'effort' | 'model-switch' | 'none'
   docHint: string
+  docUrl?: string
 }
 
 export interface ApiProviderConfig {
@@ -228,7 +303,15 @@ export interface ApiProviderConfig {
   baseUrl: string
   protocol: ApiProviderPreset['protocol']
   models: string[]
+  defaultModels?: string[]
+  thinkingSupport?: ApiProviderPreset['thinkingSupport']
+  supportedReasoning?: ReasoningLevel[]
+  customSupportedReasoning?: ReasoningLevel[]
+  modelReasoningMap?: Record<string, ReasoningLevel[]>
   endpointId?: string
+  contextWindowTokens?: number
+  docHint?: string
+  docUrl?: string
   enabled: boolean
   hasApiKey: boolean
 }
@@ -237,20 +320,358 @@ export interface AgentSelection {
   backendId: string
   model: string
   reasoning: ReasoningLevel
+  contextWindowOverride?: number
 }
 
-export type StreamChunkEvent =
-  | { requestId: string; type: 'status'; status: string }
-  | { requestId: string; type: 'thinking_delta'; delta: string }
-  | { requestId: string; type: 'text_delta'; delta: string }
-  | { requestId: string; type: 'tool_call'; toolName: string; argsPreview: string }
-  | { requestId: string; type: 'tool_result'; toolName: string; summary: string }
-  | { requestId: string; type: 'diff_proposal'; proposal: DiffProposal }
-  | { requestId: string; type: 'session'; sessionId: string }
-  | { requestId: string; type: 'done'; fullText: string; thinkingText: string }
-  | { requestId: string; type: 'error'; message: string }
+export interface AgentTelemetrySnapshot {
+  backendId: string
+  model: string
+  contextUsedTokens: number
+  contextWindowTokens: number
+  contextUsageRatio: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  inputTokens: number
+  outputTokens: number
+  cacheHitRate?: number
+  tokensPerSecond: number
+  isEstimated: boolean
+  sourceLabel: string
+  updatedAt: number
+}
 
-export type AgentRoleId = 'coordinator' | 'writer' | 'reviewer1' | 'reviewer2'
+export type StreamChunkEvent = (
+  | { type: 'status'; status: string }
+  | { type: 'thinking_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_call'; toolCallId?: string; toolName: string; argsPreview: string }
+  | { type: 'tool_result'; toolCallId?: string; toolName: string; summary: string; isError?: boolean }
+  | { type: 'diff_proposal'; proposal: DiffProposal }
+  | { type: 'session'; sessionId: string }
+  | { type: 'telemetry'; telemetry: AgentTelemetrySnapshot }
+  | {
+      type: 'workflow_steps'
+      steps: WorkflowStepRecord[]
+      currentAction?: string
+      stepStartedAt?: number
+    }
+  | { type: 'done'; fullText: string; thinkingText: string }
+  | { type: 'error'; message: string }
+) & {
+  requestId: string
+  swarmSessionId?: string
+  memberRole?: SwarmMemberRole
+  memberId?: string
+  memberName?: string
+}
+
+export type AgentRoleId =
+  | 'coordinator'
+  | 'writer'
+  | 'reviewer1'
+  | 'reviewer2'
+  | 'world-architect'
+  | 'outline-architect'
+
+export type SwarmMemberRole = AgentRoleId
+export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed' | 'error'
+
+export interface CompactedContextRecord {
+  summary: string
+  compactedThroughMessageId?: string
+  compactedTurnCount: number
+  beforeTokens: number
+  afterTokens: number
+  contextWindowTokens: number
+  beforeRatio: number
+  afterRatio: number
+  trigger: 'auto' | 'manual'
+  focusInstructions?: string
+  compactionCount: number
+  updatedAt: number
+}
+
+export interface CompactionNoticePayload {
+  id: string
+  trigger: 'auto' | 'manual'
+  targetRoles: SwarmMemberRole[]
+  targetNames: string[]
+  beforeTokens: number
+  afterTokens: number
+  contextWindowTokens: number
+  beforeRatio: number
+  afterRatio: number
+  compactedTurnCount: number
+  summary: string
+  focusInstructions?: string
+  timestamp: number
+}
+
+export interface SwarmMemberRecord {
+  id: string
+  role: SwarmMemberRole
+  displayName: string
+  avatarId: string
+  state: SwarmMemberState
+  selection: AgentSelection
+  sessionId?: string
+  currentTaskTitle?: string
+  roundCount: number
+  lastOutputSnippet?: string
+  compactedMemory?: CompactedContextRecord | null
+  telemetry?: AgentTelemetrySnapshot | null
+  transcript: Array<{ role: 'user' | 'assistant' | 'system'; content: string; timestamp: number }>
+  updatedAt: number
+}
+
+export interface SwarmBoardMessage {
+  id: string
+  sessionId: string
+  fromId: string
+  fromName: string
+  fromRole: SwarmMemberRole | 'user' | 'monitor'
+  fromAvatarId?: string
+  toId: string
+  toName: string
+  toRole: SwarmMemberRole | 'all' | 'user'
+  kind: 'brief' | 'dispatch' | 'draft' | 'review-pass' | 'review-revise' | 'question' | 'user-note' | 'system'
+  content: string
+  modelLabel?: string
+  round?: number
+  timestamp: number
+}
+
+export interface SwarmTaskNode {
+  id: string
+  title: string
+  description: string
+  status: 'pending' | 'in_progress' | 'completed' | 'revise' | 'blocked'
+  ownerRole: SwarmMemberRole
+  ownerName: string
+  blockedBy: string[]
+  targetRelPath?: string
+  revisionCount: number
+  startedAt?: number
+  finishedAt?: number
+  durationMs?: number
+  updatedAt: number
+}
+
+export type NovelPermissionScope = 'selected' | 'all-works'
+
+export interface SessionPermissionPolicy {
+  scopeMode: NovelPermissionScope
+  allowedProjectRoots: string[]
+  autoGrantedProjectRoots: string[]
+  deniedProjectRoots?: string[]
+}
+
+export interface ProjectCardPayload {
+  projectRoot: string
+  title: string
+  mode: CreationMode
+  entryRelPath?: string
+  isNewProject?: boolean
+  autoGranted?: boolean
+  changedFiles?: string[]
+}
+
+export interface ConfirmPlanCardPayload {
+  id: string
+  title: string
+  summary: string
+  mode: CreationMode
+  subTemplate?: SubTemplateId
+  targetWordCount?: number
+  wordCountToleranceMode?: WordCountToleranceMode
+  wordCountTolerancePct?: number
+  deliveryBatchMode?: DeliveryBatchMode
+  deliveryChapterCount?: number
+  chapterAllocationMode?: ChapterAllocationMode
+  plannedChapterCount?: number
+  wordsPerChapter?: number
+  needsWorldArchitect?: boolean
+  needsOutlineArchitect?: boolean
+  stopAfterStage?: MilestoneStopAt
+  writingStyle?: string
+  writingStyleCustom?: string
+  reviewMode: ReviewMode
+  suggestedTitle: string
+  executePrompt: string
+  workflowSteps?: string[]
+  status: 'pending' | 'confirmed' | 'cancelled'
+}
+
+export interface CheckpointCardPayload {
+  id: string
+  stage: 'world' | 'outline'
+  title: string
+  summary: string
+  artifactPaths: string[]
+  nextStageLabel: string
+  status: 'pending' | 'continued' | 'revising'
+  remainingConfig: {
+    title: string
+    mode: CreationMode
+    subTemplate: SubTemplateId
+    reviewMode: ReviewMode
+    projectRoot: string
+    entryRelPath: string
+    executePrompt: string
+    needsOutlineArchitect: boolean
+    runWriter: boolean
+    runReview: boolean
+    maxRevisions: number
+    stopAfterStage?: MilestoneStopAt
+  }
+}
+
+export interface MonitorRecoveryCardPayload {
+  id: string
+  failedMemberId: string
+  failedMemberRole: SwarmMemberRole
+  failedMemberName: string
+  failedStage: 'world' | 'outline' | 'draft' | 'review'
+  anomalyKind: 'thinking-loop' | 'text-loop' | 'idle-stall' | 'thinking-overflow' | 'empty-output'
+  reason: string
+  attemptedReasoningLevels: ReasoningLevel[]
+  currentSelection: AgentSelection
+  status: 'pending' | 'resumed' | 'dismissed'
+  resumeConfig: {
+    title: string
+    mode: CreationMode
+    subTemplate: SubTemplateId
+    reviewMode: ReviewMode
+    projectRoot: string
+    entryRelPath: string
+    executePrompt: string
+    planSummary?: string
+    needsWorldArchitect: boolean
+    needsOutlineArchitect: boolean
+    runWriter: boolean
+    runReview: boolean
+    maxRevisions: number
+    stopAfterStage?: MilestoneStopAt
+    customStepTitles?: string[]
+  }
+}
+
+export interface PausedWorkflowPayload {
+  id: string
+  pausedAt: number
+  pausedStage: 'world' | 'outline' | 'draft' | 'review'
+  pausedMemberId: string
+  pausedMemberRole: SwarmMemberRole
+  pausedMemberName: string
+  reason: string
+  status: 'paused' | 'resumed' | 'discarded'
+  resumeConfig: MonitorRecoveryCardPayload['resumeConfig'] & {
+    skipWorldWriting?: boolean
+    skipOutlineWriting?: boolean
+  }
+}
+
+export interface SwarmCrewActionDirective {
+  action: 'interrupt' | 'kill' | 'replace_model' | 'resume'
+  targetRole?: SwarmMemberRole
+  targetMemberId?: string
+  backendId?: string
+  model?: string
+  reason?: string
+}
+
+export interface PermissionApprovalCardPayload {
+  id: string
+  projectRoot: string
+  projectTitle: string
+  relPath: string
+  operation: 'write' | 'edit' | 'delete' | 'mkdir'
+  requestedBy: string
+  status: 'pending' | 'allowed-once' | 'allowed-session' | 'rejected'
+}
+
+export interface SessionCreationParams {
+  mode: CreationMode
+  subTemplate: SubTemplateId
+  targetWordCount: number
+  wordCountToleranceMode?: WordCountToleranceMode
+  wordCountTolerancePct?: number
+  deliveryBatchMode?: DeliveryBatchMode
+  deliveryChapterCount?: number
+  chapterAllocationMode?: ChapterAllocationMode
+  plannedChapterCount?: number
+  wordsPerChapter?: number
+  stopAfterStage?: MilestoneStopAt
+  writingStyle?: string
+  writingStyleCustom?: string
+  reviewMode: ReviewMode
+  teamEnabled?: boolean
+  genreExplicitlyChosen?: boolean
+  projectTitle?: string
+  attachedFiles?: Array<{ fileName: string; charCount: number; role: ImportFileRole }>
+}
+
+export interface SwarmAgentTimerRecord {
+  id: string
+  sessionId: string
+  memberId: string
+  memberRole: SwarmMemberRole
+  memberName: string
+  reason: string
+  prompt: string
+  delayMs: number
+  mode: 'once' | 'interval'
+  fireAt: number
+  createdAt: number
+  firedCount: number
+  maxFires: number
+  status: 'scheduled' | 'running' | 'completed' | 'cancelled'
+}
+
+export interface QueuedUserMessage {
+  id: string
+  content: string
+  imageAttachments?: ChatImageAttachment[]
+  quote?: ChatQuoteRef
+  createdAt: number
+}
+
+export interface SteeringUserMessage {
+  id: string
+  content: string
+  targetMemberId?: string
+  imageAttachments?: ChatImageAttachment[]
+  quote?: ChatQuoteRef
+  status: 'pending' | 'applied'
+  createdAt: number
+}
+
+export interface AgentSessionRecord {
+  id: string
+  title: string
+  customTitle?: string
+  projectRoots: string[]
+  activeProjectRoot?: string
+  permission: SessionPermissionPolicy
+  creationParams: SessionCreationParams
+  coordinatorSelection: AgentSelection
+  messages: ChatMessage[]
+  members: SwarmMemberRecord[]
+  boardMessages: SwarmBoardMessage[]
+  tasks: SwarmTaskNode[]
+  activeTimers?: SwarmAgentTimerRecord[]
+  queuedMessages?: QueuedUserMessage[]
+  steeringNotes?: SteeringUserMessage[]
+  workflowStartedAt?: number
+  liveWorkflowSteps?: WorkflowStepRecord[]
+  pausedWorkflow?: PausedWorkflowPayload | null
+  compactedContext?: CompactedContextRecord | null
+  telemetry: AgentTelemetrySnapshot | null
+  dshSessionId?: string
+  pendingApproval?: PermissionApprovalCardPayload | null
+  createdAt: number
+  updatedAt: number
+}
 
 export interface AgentCommsMessage {
   id: string
@@ -269,15 +690,59 @@ export interface ActiveWorkEntry {
   stage: 'planning' | 'writing' | 'reviewing' | 'revising' | 'completing' | 'idle'
   statusLabel: string
   activeRole: AgentRoleId
+  sessionId?: string
+  mode?: CreationMode
+  completedSteps?: number
+  totalSteps?: number
+  workingMembersCount?: number
   updatedAt: number
+}
+
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+export interface ChatImageAttachment {
+  id: string
+  name: string
+  mediaType: ImageMediaType
+  bytes: number
+  width?: number
+  height?: number
+  localPath: string
+  previewDataUrl?: string
+}
+
+export interface ChatQuoteRef {
+  messageId: string
+  role: 'user' | 'assistant'
+  excerpt: string
 }
 
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
   content: string
-  kind?: 'text' | 'plan-proposal' | 'review-mode-ask' | 'question'
+  kind?:
+    | 'text'
+    | 'plan-proposal'
+    | 'review-mode-ask'
+    | 'question'
+    | 'project-card'
+    | 'approval-card'
+    | 'checkpoint-card'
+    | 'recovery-card'
+    | 'paused-workflow'
+    | 'compaction-notice'
   actionExecuted?: boolean
+  imageAttachments?: ChatImageAttachment[]
+  attachedFiles?: Array<{
+    id?: string
+    fileName: string
+    charCount: number
+    role: ImportFileRole
+    detectedNovelTitle?: string
+  }>
+  quote?: ChatQuoteRef
+  editedAt?: number
   planPayload?: {
     taskTitle: string
     executePrompt: string
@@ -286,8 +751,28 @@ export interface ChatMessage {
     pendingPrompt: string
     targetRelPath?: string
   }
+  projectCard?: ProjectCardPayload
+  confirmCard?: ConfirmPlanCardPayload
+  checkpointCard?: CheckpointCardPayload
+  recoveryCard?: MonitorRecoveryCardPayload
+  pausedWorkflowCard?: PausedWorkflowPayload
+  compactionCard?: CompactionNoticePayload
+  approvalCard?: PermissionApprovalCardPayload
+  composedMeta?: {
+    mode: CreationMode
+    subTemplate: SubTemplateId
+    targetWordCount: number
+    reviewMode: ReviewMode
+    writingStyle?: string
+    writingStyleCustom?: string
+    skillIds: SkillId[]
+    fullComposedPrompt: string
+  }
   thinking?: string
-  toolLogs?: Array<{ toolName: string; detail: string }>
+  toolLogs?: ChatToolLogItem[]
+  workflowSteps?: WorkflowStepRecord[]
+  durationMs?: number
+  elapsedMs?: number
   proposal?: DiffProposal
   reviewVerdict?: {
     round: 1 | 2
@@ -435,6 +920,50 @@ export interface SkillRegistryItem {
   checkedAt?: number
   summary: string
   scripts: string[]
+  isBuiltin?: boolean
+  enabled?: boolean
+  source?: 'builtin' | 'local-import' | 'github' | 'custom'
+  localPath?: string
+}
+
+export type ExportScope = 'full' | 'world' | 'outline' | 'project-zip'
+export type ExportFormat = 'docx' | 'pdf' | 'txt' | 'zip'
+
+export interface ProjectExportAvailability {
+  hasWorld: boolean
+  hasOutline: boolean
+  hasProse: boolean
+  worldCount: number
+  outlineCount: number
+  proseCount: number
+}
+
+export interface BatchImportItem {
+  id: string
+  filePath: string
+  fileName: string
+  ext: string
+  selected: boolean
+  detectedNovelTitle: string
+  role: ImportFileRole
+  charCount: number
+  previewText: string
+  markdownContent: string
+  isZipArchive?: boolean
+  zipFileCount?: number
+  error?: string
+}
+
+export interface ZipImportPreview {
+  zipPath: string
+  suggestedTitle: string
+  suggestedMode: CreationMode
+  totalFiles: number
+  worldFiles: string[]
+  outlineFiles: string[]
+  proseFiles: string[]
+  otherFiles: string[]
+  hasAnnotations: boolean
 }
 
 export interface AppUpdateInfo {
@@ -447,6 +976,13 @@ export interface AppUpdateInfo {
   assetName?: string
   assetSize?: number
   checkedAt: number
+}
+
+export interface PendingAppUpdate {
+  version: string
+  installerPath: string
+  assetName: string
+  downloadedAt: number
 }
 
 export interface RadarTrendAnalysis {

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="bg-writer-m1" x1="15" y1="12" x2="111" y2="119" gradientUnits="userSpaceOnUse"><stop stop-color="#e2f4ff"/><stop offset="1" stop-color="#e8e5fb"/></linearGradient>
+    <linearGradient id="skin-writer-m1" x1="45" y1="26" x2="75" y2="101" gradientUnits="userSpaceOnUse"><stop stop-color="#ffe7d2"/><stop offset="1" stop-color="#f1b99c"/></linearGradient>
+    <linearGradient id="hair-writer-m1" x1="38" y1="20" x2="89" y2="99" gradientUnits="userSpaceOnUse"><stop stop-color="#b57b5e"/><stop offset="1" stop-color="#754e45"/></linearGradient>
+    <linearGradient id="shirt-writer-m1" x1="43" y1="94" x2="89" y2="130" gradientUnits="userSpaceOnUse"><stop stop-color="#668db8"/><stop offset="1" stop-color="#466d9d"/></linearGradient>
+    <linearGradient id="accent-writer-m1" x1="80" y1="20" x2="103" y2="119" gradientUnits="userSpaceOnUse"><stop stop-color="#fff3c9"/><stop offset="1" stop-color="#b3d6ea"/></linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="62" fill="url(#bg-writer-m1)"/>
+  <ellipse cx="34" cy="52" rx="26" ry="34" fill="#fff" opacity=".16"/>
+  <circle cx="18" cy="92" r="2.2" fill="#fff8e9" opacity=".8"/>
+  <circle cx="108" cy="77" r="1.8" fill="#b3d6ea" opacity=".65"/>
+  <polygon points="22.0,75.6 22.9,77.8 25.2,77.9 23.5,79.5 24.0,81.8 22.0,80.5 20.0,81.8 20.5,79.5 18.8,77.9 21.1,77.8" fill="#fff7de" stroke="#493a48" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M29 57 C24 42 32 25 46 21 C61 16 81 21 92 34 C101 45 98 62 96 72 L106 108 Q101 117 93 110 L85 75 L43 78 L36 110 Q27 116 21 108 L31 68 Z" fill="url(#hair-writer-m1)" stroke="#493a48" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M33 73 Q26 82 32 91 M95 72 Q103 83 97 92" fill="none" stroke="url(#accent-writer-m1)" stroke-width="2.4" stroke-linecap="round"/>
+  <ellipse cx="31" cy="66" rx="5.2" ry="8" fill="url(#skin-writer-m1)" stroke="#493a48" stroke-width="2"/>
+  <ellipse cx="97" cy="66" rx="5.2" ry="8" fill="url(#skin-writer-m1)" stroke="#493a48" stroke-width="2"/>
+  <path d="M20 128 C22 108 32 97 47 93 L54 89 L74 89 L82 93 C98 97 107 108 109 128 Z" fill="url(#shirt-writer-m1)" stroke="#493a48" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M53 88 L53 101 Q64 109 75 101 L75 88" fill="url(#skin-writer-m1)" stroke="#493a48" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M48 94 L63 106 L56 113 L43 98 Z M80 94 L65 106 L72 113 L85 98 Z" fill="#fff4e9" fill-opacity=".86" stroke="#493a48" stroke-width="1.7" stroke-linejoin="round"/>
+  <ellipse cx="64" cy="62" rx="33" ry="39" fill="url(#skin-writer-m1)" stroke="#493a48" stroke-width="2.6"/>
+  <path d="M29 55 C27 41 34 28 46 23 C60 16 78 22 90 32 C81 28 74 30 69 36 Q78 41 81 50 Q70 44 61 45 Q54 53 45 55 Q37 58 29 55 Z" fill="url(#hair-writer-m1)" stroke="#493a48" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M42 31 Q54 22 66 25" fill="none" stroke="#fff5e7" stroke-width="2" stroke-linecap="round" opacity=".82"/>
+  <path d="M83 32 C82 20 96 18 100 19 C101 31 93 39 83 40 C86 34 91 29 97 24 M84 40 L95 26" fill="url(#accent-writer-m1)" stroke="#493a48" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/><path d="M84 40 L80 47" stroke="#493a48" stroke-width="2" stroke-linecap="round"/>
+  <path d="M44 63 Q50 58 56 63" fill="none" stroke="#493a48" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M72 63 Q78 58 84 63" fill="none" stroke="#493a48" stroke-width="1.5" stroke-linecap="round"/>
+  <ellipse cx="50" cy="67" rx="4.4" ry="6.2" fill="#3e3449"/><ellipse cx="78" cy="67" rx="4.4" ry="6.2" fill="#3e3449"/>
+  <ellipse cx="51.3" cy="64.8" rx="1.55" ry="2" fill="#fff"/><ellipse cx="79.3" cy="64.8" rx="1.55" ry="2" fill="#fff"/>
+  
+  <ellipse cx="41" cy="76" rx="5.2" ry="2.8" fill="#ed9b9d" opacity=".43"/><ellipse cx="87" cy="76" rx="5.2" ry="2.8" fill="#ed9b9d" opacity=".43"/>
+  <path d="M60 79 Q64 82 68 79" fill="none" stroke="#8f5860" stroke-width="2" stroke-linecap="round"/>
+  <g transform="translate(91 100)"><path d="M0 2 Q7 -1 14 2 L14 17 Q7 14 0 17 Z M14 2 Q21 -1 28 2 L28 17 Q21 14 14 17 Z" fill="#fff0d9" stroke="#493a48" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 6 L10 6 M18 6 L24 6" stroke="url(#accent-writer-m1)" stroke-width="1.4" stroke-linecap="round"/></g>
+  <path d="M34 119 Q42 112 49 112 M79 112 Q88 113 95 120" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" opacity=".42"/>
+</svg>

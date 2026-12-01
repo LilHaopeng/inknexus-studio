@@ -55,6 +55,13 @@ export const InstallerApp: React.FC = () => {
   const [progressLabel, setProgressLabel] = useState('正在准备安装环境...')
   const [installError, setInstallError] = useState<string | null>(null)
   const [finalInstallDir, setFinalInstallDir] = useState('')
+  const [launchingApp, setLaunchingApp] = useState(false)
+  const [existingInstall, setExistingInstall] = useState<{
+    found: boolean
+    installDir: string
+    installedVersion?: string
+    relation: 'fresh' | 'upgrade' | 'same' | 'downgrade'
+  }>({ found: false, installDir: '', relation: 'fresh' })
 
   useEffect(() => {
     void window.inknexusInstaller?.getDefaults().then((info) => {
@@ -64,6 +71,9 @@ export const InstallerApp: React.FC = () => {
       setFreeBytes(info.freeBytes)
       setAuthor(info.author)
       setRepoUrl(info.repoUrl)
+      if (info.existingInstall) {
+        setExistingInstall(info.existingInstall)
+      }
     })
 
     const unsub = window.inknexusInstaller?.onProgress((ev) => {
@@ -95,15 +105,36 @@ export const InstallerApp: React.FC = () => {
         setProgressStep('copy')
         setProgressPercent(64)
         setProgressLabel('正在复制核心组件与创作模板，请稍候...')
+      } else if (scene === 'upgrade-welcome') {
+        setAgreementOpen(false)
+        setExistingInstall({
+          found: true,
+          installDir: installDir || 'C:\\Program Files\\InkNexusStudio',
+          installedVersion: '1.0.2',
+          relation: 'upgrade'
+        })
+        setStage('welcome')
+      } else if (scene === 'upgrade-options') {
+        setAgreementOpen(false)
+        setAgreed(true)
+        setExistingInstall({
+          found: true,
+          installDir: installDir || 'C:\\Program Files\\InkNexusStudio',
+          installedVersion: '1.0.2',
+          relation: 'upgrade'
+        })
+        setStage('options')
       } else if (scene === 'complete') {
         setAgreementOpen(false)
         setStage('complete')
-        setFinalInstallDir(installDir || 'C:\\Users\\Demo\\AppData\\Local\\Programs\\InkNexusStudio')
+        setFinalInstallDir(installDir || 'C:\\Program Files\\InkNexusStudio')
       }
     }
   }, [installDir])
 
   const hasEnoughSpace = freeBytes === 0 || freeBytes >= requiredBytes
+  const isUpgrade = existingInstall.found && existingInstall.relation === 'upgrade'
+  const isSameInstall = existingInstall.found && existingInstall.relation === 'same'
 
   const handleWelcomeInstallClick = () => {
     if (!agreed) {
@@ -119,6 +150,9 @@ export const InstallerApp: React.FC = () => {
     if (picked) {
       setInstallDir(picked.installDir)
       setFreeBytes(picked.freeBytes)
+      if (picked.existingInstall) {
+        setExistingInstall(picked.existingInstall)
+      }
     }
   }
 
@@ -126,6 +160,9 @@ export const InstallerApp: React.FC = () => {
     if (!installDir.trim()) return
     const res = await window.inknexusInstaller.checkSpace(installDir.trim())
     setFreeBytes(res.freeBytes)
+    if (res.existingInstall) {
+      setExistingInstall(res.existingInstall)
+    }
   }
 
   const handleStartInstall = async () => {
@@ -247,7 +284,7 @@ export const InstallerApp: React.FC = () => {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="text-2xl font-bold tracking-tight text-[#1E1A36]">墨枢</span>
-                      <span className="rounded-full bg-[#7453DC]/12 px-2 py-0.5 text-[11px] font-semibold text-[#684BD2]">
+                      <span className="rounded-full bg-[#7453DC]/12 px-2 py-0.5 text-xs font-semibold text-[#684BD2]">
                         v{version}
                       </span>
                     </div>
@@ -264,6 +301,20 @@ export const InstallerApp: React.FC = () => {
                   </p>
                 </div>
 
+                {/* Existing Install / Upgrade Pill */}
+                {existingInstall.found && (
+                  <div className="inline-flex items-center gap-1.5 rounded-full border border-[#7453DC]/35 bg-white/85 px-3 py-1 text-xs font-medium text-[#5335B8] shadow-sm">
+                    <Sparkles className="h-3 w-3 text-[#7855DA]" />
+                    <span>
+                      {isUpgrade
+                        ? `检测到已安装 v${existingInstall.installedVersion || '旧版本'}，将更新安装至 v${version}`
+                        : isSameInstall
+                          ? `检测到本机已安装同版本 v${version}，可覆盖修复安装`
+                          : `检测到本机已安装 v${existingInstall.installedVersion}（当前包为 v${version}）`}
+                    </span>
+                  </div>
+                )}
+
                 {/* Primary CTA + Mandatory Agreement Checkbox Underneath */}
                 <div className="w-full max-w-md space-y-2.5 pt-1">
                   <button
@@ -276,7 +327,9 @@ export const InstallerApp: React.FC = () => {
                         : 'bg-[#C8C2DC] text-white/90 cursor-not-allowed shadow-none'
                     }`}
                   >
-                    <span>立即安装</span>
+                    <span>
+                      {isUpgrade ? '立即更新安装' : isSameInstall ? '覆盖修复安装' : '立即安装'}
+                    </span>
                     <ArrowRight className="h-4 w-4" />
                   </button>
 
@@ -313,7 +366,7 @@ export const InstallerApp: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="pt-1 text-[11px] text-[#7A7694]">
+                <div className="pt-1 text-xs text-[#7A7694]">
                   作者：
                   <button
                     type="button"
@@ -332,7 +385,16 @@ export const InstallerApp: React.FC = () => {
             <div className="mx-auto flex h-full w-full max-w-2xl flex-col justify-between py-2">
               <div className="space-y-4">
                 <div>
-                  <h2 className="text-xl font-bold text-[#1A1A28]">选择安装位置</h2>
+                  <h2 className="text-xl font-bold text-[#1A1A28]">
+                    {isUpgrade ? '确认更新安装位置' : '选择安装位置'}
+                  </h2>
+                  {existingInstall.found && (
+                    <p className="mt-1 text-xs text-[#5E3FC4]">
+                      {isUpgrade
+                        ? `已自动识别之前安装目录（原版本 v${existingInstall.installedVersion || '未知'}），更新安装将保留 Contents 作品文件与设置。`
+                        : `该目录已包含 Ink Nexus v${existingInstall.installedVersion || version}，继续将覆盖应用程序组件并保留 Contents 作品。`}
+                    </p>
+                  )}
                 </div>
 
                 <div className="rounded-2xl border border-[#DED5F7] bg-white/80 p-4 shadow-xs backdrop-blur-md space-y-3">
@@ -356,7 +418,7 @@ export const InstallerApp: React.FC = () => {
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#6B6785]">
+                  <div className="flex flex-wrap items-center gap-4 text-xs text-[#6B6785]">
                     <span>所需空间：约 {formatGbOrMb(requiredBytes)}</span>
                     <span className={!hasEnoughSpace ? 'font-semibold text-red-600' : ''}>
                       可用空间：{freeBytes > 0 ? formatGbOrMb(freeBytes) : '计算中...'}
@@ -413,7 +475,9 @@ export const InstallerApp: React.FC = () => {
                   onClick={() => void handleStartInstall()}
                   className="inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#5B6BE8] px-6 text-xs font-semibold text-white shadow-md transition hover:opacity-95 disabled:opacity-45"
                 >
-                  <span>开始安装</span>
+                  <span>
+                    {isUpgrade ? '开始更新安装' : isSameInstall ? '开始覆盖安装' : '开始安装'}
+                  </span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </div>
@@ -474,7 +538,7 @@ export const InstallerApp: React.FC = () => {
                       return (
                         <div key={st.id} className="flex flex-col items-center gap-1.5">
                           <span
-                            className={`flex h-6 w-6 items-center justify-center rounded-full border text-[11px] font-bold transition ${
+                            className={`flex h-6 w-6 items-center justify-center rounded-full border text-xs font-bold transition ${
                               done
                                 ? 'border-[#684BD2] bg-[#684BD2] text-white'
                                 : active
@@ -485,7 +549,7 @@ export const InstallerApp: React.FC = () => {
                             {done ? <Check className="h-3.5 w-3.5" /> : idx + 1}
                           </span>
                           <span
-                            className={`text-[11px] ${
+                            className={`text-xs ${
                               done || active ? 'font-semibold text-[#2C2847]' : 'text-[#8C87A5]'
                             }`}
                           >
@@ -510,11 +574,13 @@ export const InstallerApp: React.FC = () => {
               </div>
 
               <div>
-                <h2 className="text-2xl font-bold text-[#1A1A28]">安装完成！</h2>
+                <h2 className="text-2xl font-bold text-[#1A1A28]">
+                  {isUpgrade ? '更新完成！' : '安装完成！'}
+                </h2>
                 <p className="mt-1.5 text-xs text-[#5F5C78]">
                   墨枢 · InkNexus Studio {version} 已成功部署至本机：
                 </p>
-                <div className="mt-2 rounded-xl border border-[#DFD8F5] bg-white/80 px-3 py-1.5 font-mono text-[11px] text-[#4C4768]">
+                <div className="mt-2 rounded-xl border border-[#DFD8F5] bg-white/80 px-3 py-1.5 font-mono text-xs text-[#4C4768]">
                   {finalInstallDir}
                 </div>
               </div>
@@ -529,11 +595,20 @@ export const InstallerApp: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void window.inknexusInstaller.launchApp(finalInstallDir)}
-                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#5B6BE8] px-6 text-xs font-semibold text-white shadow-md hover:opacity-95"
+                  disabled={launchingApp}
+                  onClick={async () => {
+                    if (launchingApp) return
+                    setLaunchingApp(true)
+                    try {
+                      await window.inknexusInstaller.launchApp(finalInstallDir)
+                    } finally {
+                      setTimeout(() => setLaunchingApp(false), 1200)
+                    }
+                  }}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#5B6BE8] px-6 text-xs font-semibold text-white shadow-md hover:opacity-95 disabled:opacity-65"
                 >
                   <Rocket className="h-4 w-4" />
-                  <span>立即启动 墨枢 InkNexus Studio</span>
+                  <span>{launchingApp ? '正在启动...' : '立即启动'}</span>
                 </button>
               </div>
             </div>
@@ -575,7 +650,7 @@ export const InstallerApp: React.FC = () => {
               </div>
 
               <div className="flex items-center justify-between border-t border-[#EDE8FA] bg-[#FAF8FF] px-5 py-3">
-                <span className="text-[11px] text-[#7A7694]">
+                <span className="text-xs text-[#7A7694]">
                   开源仓库：github.com/LilHaopeng/inknexus-studio (MIT)
                 </span>
                 <div className="flex items-center gap-2">

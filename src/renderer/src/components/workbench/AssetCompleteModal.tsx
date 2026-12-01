@@ -89,7 +89,7 @@ export const AssetCompleteModal: React.FC<AssetCompleteModalProps> = ({
               <button
                 type="button"
                 onClick={() => void handlePickRefs()}
-                className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-[11px] font-medium text-text-primary hover:border-accent hover:text-accent"
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-xs font-medium text-text-primary hover:border-accent hover:text-accent"
               >
                 <Paperclip className="h-3 w-3" />
                 上传参考文件
@@ -98,7 +98,7 @@ export const AssetCompleteModal: React.FC<AssetCompleteModalProps> = ({
             {files.length > 0 && (
               <div className="max-h-28 space-y-1 overflow-y-auto rounded-xl border border-border bg-surface-raised p-2">
                 {files.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between gap-2 text-[11px]">
+                  <div key={f.id} className="flex items-center justify-between gap-2 text-xs">
                     <span className="flex min-w-0 items-center gap-1.5 text-text-primary">
                       <FileText className="h-3.5 w-3.5 shrink-0 text-accent" />
                       <span className="truncate">{f.fileName}</span>

@@ -1,0 +1,375 @@
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import JSZip from 'jszip'
+import type { ExportFormat, ExportScope, ProjectExportAvailability } from '@shared/types'
+import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
+import { SkillLoader } from '../orchestrator/skill-loader'
+import { AppDataStore } from '../storage/appdata-store'
+import { PythonRunner } from './python-runner'
+
+export interface ExportableAssetFile {
+  relPath: string
+  absPath: string
+  heading: string
+  category: 'world' | 'outline' | 'prose' | 'other'
+}
+
+const IGNORED_EXPORT_DIRS = new Set(['.git', 'node_modules', '交付', '版本', '.backups', '.raw-backup'])
+
+function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'other' {
+  const norm = relPath.replace(/\\/g, '/').toLowerCase()
+  const base = path.basename(norm)
+
+  if (base.includes('声口卡') || base.includes('写作状态')) return 'other'
+
+  if (
+    norm.startsWith('设定/') ||
+    /世界观|设定|规则|人物卡|角色状态/.test(base)
+  ) {
+    return 'world'
+  }
+
+  if (
+    norm.startsWith('大纲/') ||
+    norm.startsWith('阶段细纲/') ||
+    /大纲|细纲|故事dna|故事架构|脑洞与节拍|季播总案|卡点|伏笔/.test(base)
+  ) {
+    return 'outline'
+  }
+
+  if (
+    norm.startsWith('正文/') ||
+    norm.startsWith('剧本/') ||
+    /第\d+[章节集回]/.test(base)
+  ) {
+    return 'prose'
+  }
+
+  return 'other'
+}
+
+export function scanExportableAssets(projectRoot: string): ExportableAssetFile[] {
+  if (!projectRoot || !fs.existsSync(projectRoot)) return []
+  const files: ExportableAssetFile[] = []
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4 || !fs.existsSync(dir)) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || IGNORED_EXPORT_DIRS.has(entry.name)) continue
+      const absPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(absPath, depth + 1)
+      } else if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
+        const relPath = path.relative(projectRoot, absPath).replace(/\\/g, '/')
+        const heading = entry.name.replace(/\.(md|txt)$/i, '')
+        files.push({
+          relPath,
+          absPath,
+          heading,
+          category: classifyExportFile(relPath)
+        })
+      }
+    }
+  }
+
+  walk(projectRoot, 0)
+  return files
+}
+
+export function inspectProjectExportAvailability(projectRoot: string): ProjectExportAvailability {
+  try {
+    const assets = scanExportableAssets(projectRoot)
+    const worldCount = assets.filter((f) => f.category === 'world').length
+    const outlineCount = assets.filter((f) => f.category === 'outline').length
+    const proseCount = assets.filter((f) => f.category === 'prose').length
+    return {
+      hasWorld: worldCount > 0,
+      hasOutline: outlineCount > 0,
+      hasProse: proseCount > 0,
+      worldCount,
+      outlineCount,
+      proseCount
+    }
+  } catch {
+    return {
+      hasWorld: false,
+      hasOutline: false,
+      hasProse: false,
+      worldCount: 0,
+      outlineCount: 0,
+      proseCount: 0
+    }
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function renderBookHtml(title: string, scopeLabel: string, sections: Array<{ heading: string; body: string }>): string {
+  const sectionHtml = sections
+    .map((sec, idx) => {
+      const paras = sec.body
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => `<p>${escapeHtml(line)}</p>`)
+        .join('\n')
+      return `
+        <section class="chapter ${idx > 0 ? 'page-break' : ''}">
+          <h2>${escapeHtml(sec.heading)}</h2>
+          ${paras || '<p class="empty">（本章暂无内容）</p>'}
+        </section>
+      `
+    })
+    .join('\n')
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(title)} - ${escapeHtml(scopeLabel)}</title>
+  <style>
+    @page { size: A4; margin: 16mm 15mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
+      color: #1e293b;
+      line-height: 1.85;
+      font-size: 11.5pt;
+      margin: 0;
+      padding: 0;
+    }
+    .cover {
+      text-align: center;
+      padding: 48px 16px 32px;
+      border-bottom: 1px solid #cbd5e1;
+      margin-bottom: 28px;
+    }
+    .cover h1 {
+      font-size: 22pt;
+      margin: 0 0 10px;
+      letter-spacing: 0.04em;
+      color: #0f172a;
+    }
+    .cover .subtitle {
+      font-size: 10.5pt;
+      color: #64748b;
+    }
+    .chapter.page-break {
+      break-before: page;
+      page-break-before: always;
+    }
+    .chapter h2 {
+      font-size: 15pt;
+      margin: 0 0 18px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #e2e8f0;
+      color: #0f172a;
+    }
+    .chapter p {
+      margin: 0 0 10px;
+      text-indent: 2em;
+      text-align: justify;
+      word-break: break-word;
+    }
+    .chapter p.empty {
+      color: #94a3b8;
+      text-indent: 0;
+    }
+  </style>
+</head>
+<body>
+  <header class="cover">
+    <h1>《${escapeHtml(title)}》</h1>
+    <div class="subtitle">${escapeHtml(scopeLabel)} · 墨枢 InkNexus Studio 排版导出</div>
+  </header>
+  ${sectionHtml}
+</body>
+</html>`
+}
+
+async function renderHtmlToPdf(html: string): Promise<Buffer> {
+  const electronMod = await import('electron').catch(() => null)
+  const BrowserWindowCtor = electronMod?.BrowserWindow
+  if (!BrowserWindowCtor) {
+    throw new Error('当前非桌面应用运行环境，无法调用 Electron PDF 排版引擎')
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ink-pdf-'))
+  const tmpHtml = path.join(tmpDir, 'export.html')
+  fs.writeFileSync(tmpHtml, html, 'utf8')
+
+  const win = new BrowserWindowCtor({
+    width: 900,
+    height: 1200,
+    show: false,
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+
+  try {
+    await win.loadFile(tmpHtml)
+    const pdfData = await win.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      margins: { top: 0.6, bottom: 0.6, left: 0.6, right: 0.6 }
+    })
+    return Buffer.from(pdfData)
+  } finally {
+    if (!win.isDestroyed()) {
+      win.destroy()
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+export async function exportProjectEnhanced(params: {
+  projectRoot: string
+  title: string
+  scope: ExportScope
+  format: ExportFormat
+  outputDir?: string
+  store?: AppDataStore
+}): Promise<{ ok: boolean; outputPath?: string; outputDir: string; message: string }> {
+  const resolvedRoot = path.resolve(params.projectRoot)
+  if (!fs.existsSync(resolvedRoot)) {
+    throw new Error(`作品目录不存在：${params.projectRoot}`)
+  }
+
+  const deliveryDir = params.outputDir?.trim()
+    ? path.resolve(params.outputDir.trim())
+    : path.join(resolvedRoot, '交付')
+  fs.mkdirSync(deliveryDir, { recursive: true })
+  const safeTitle = params.title.trim().replace(/[\\/:*?"<>|]/g, '_') || path.basename(resolvedRoot)
+
+  if (params.scope === 'project-zip' || params.format === 'zip') {
+    const zip = new JSZip()
+    const walkZip = (dir: string, depth: number) => {
+      if (depth > 6 || !fs.existsSync(dir)) return
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || IGNORED_EXPORT_DIRS.has(entry.name)) continue
+        const abs = path.join(dir, entry.name)
+        const rel = path.relative(resolvedRoot, abs).replace(/\\/g, '/')
+        if (entry.isDirectory()) {
+          walkZip(abs, depth + 1)
+        } else if (entry.isFile()) {
+          zip.file(rel, fs.readFileSync(abs))
+        }
+      }
+    }
+
+    walkZip(resolvedRoot, 0)
+
+    if (params.store) {
+      const annotations = params.store.listAnnotations(resolvedRoot).map((ann) => ({
+        ...ann,
+        filePath: path.isAbsolute(ann.filePath)
+          ? path.relative(resolvedRoot, ann.filePath).replace(/\\/g, '/')
+          : ann.filePath
+      }))
+      const canonLocks = params.store.listCanonLocks(resolvedRoot)
+      zip.file(
+        '.inknexus-meta.json',
+        JSON.stringify(
+          {
+            version: 1,
+            title: params.title,
+            exportedAt: Date.now(),
+            annotations,
+            canonLocks
+          },
+          null,
+          2
+        )
+      )
+    }
+
+    const outZipPath = path.join(deliveryDir, `《${safeTitle}》_完整工程包.zip`)
+    const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+    fs.writeFileSync(outZipPath, zipBuffer)
+
+    return {
+      ok: true,
+      outputPath: outZipPath,
+      outputDir: deliveryDir,
+      message: `已导出完整作品工程包：${path.basename(outZipPath)}`
+    }
+  }
+
+  const targetCategory: 'world' | 'outline' | 'prose' =
+    params.scope === 'world' ? 'world' : params.scope === 'outline' ? 'outline' : 'prose'
+  const scopeLabel =
+    targetCategory === 'world' ? '世界观设定集' : targetCategory === 'outline' ? '故事大纲' : '全部正文'
+
+  const matchedFiles = scanExportableAssets(resolvedRoot).filter((f) => f.category === targetCategory)
+  if (matchedFiles.length === 0) {
+    throw new Error(`暂无对应数据：当前作品下没有可导出的${scopeLabel}文件`)
+  }
+
+  const sections = matchedFiles.map((f) => ({
+    heading: f.heading,
+    body: stripAgentMarkupForDisplay(fs.readFileSync(f.absPath, 'utf8'))
+  }))
+
+  if (params.format === 'docx') {
+    const runner = new PythonRunner(new SkillLoader())
+    const res = await runner.exportSelectedAssets({
+      projectRoot: resolvedRoot,
+      title: params.title,
+      category: targetCategory,
+      relPaths: matchedFiles.map((f) => f.relPath),
+      mergeMode: 'merged',
+      outputDir: deliveryDir
+    })
+    return {
+      ok: res.ok,
+      outputPath: res.outputFiles[0],
+      outputDir: res.outputDir,
+      message: res.message
+    }
+  }
+
+  if (params.format === 'txt') {
+    const outTxtPath = path.join(deliveryDir, `《${safeTitle}》_${scopeLabel}.txt`)
+    const content = sections
+      .map((s) => `${s.heading}\n\n${s.body}`)
+      .join('\n\n====================\n\n')
+    fs.writeFileSync(outTxtPath, content, 'utf8')
+    return {
+      ok: true,
+      outputPath: outTxtPath,
+      outputDir: deliveryDir,
+      message: `已生成纯净 TXT：${path.basename(outTxtPath)}`
+    }
+  }
+
+  // PDF export
+  const html = renderBookHtml(params.title, scopeLabel, sections)
+  const pdfBuffer = await renderHtmlToPdf(html)
+  const outPdfPath = path.join(deliveryDir, `《${safeTitle}》_${scopeLabel}.pdf`)
+  fs.writeFileSync(outPdfPath, pdfBuffer)
+
+  return {
+    ok: true,
+    outputPath: outPdfPath,
+    outputDir: deliveryDir,
+    message: `已生成排版 PDF：${path.basename(outPdfPath)}`
+  }
+}

@@ -3,12 +3,15 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { verifySanitizedBuild } from './verify-sanitized-build.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
 const NSI_PATH = path.join(ROOT, 'build', 'custom-installer.nsi')
+const UNINST_NSI_PATH = path.join(ROOT, 'build', 'custom-uninstaller.nsi')
 const UNPACKED_EXE = path.join(ROOT, 'dist', 'win-unpacked', '墨枢 InkNexus Studio.exe')
+const UNINST_OUT_EXE = path.join(ROOT, 'dist', 'win-unpacked', 'uninstall.exe')
 const OUT_EXE = path.join(ROOT, 'dist', `墨枢 InkNexus Studio Setup ${PKG.version}.exe`)
 
 function findMakensis() {
@@ -43,14 +46,25 @@ if (!fs.existsSync(UNPACKED_EXE)) {
   process.exit(1)
 }
 
-// Ensure UTF-8 BOM on .nsi file for NSIS 3 Unicode parser
-const rawBuf = fs.readFileSync(NSI_PATH)
-if (!(rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf)) {
-  const bom = Buffer.from([0xef, 0xbb, 0xbf])
-  fs.writeFileSync(NSI_PATH, Buffer.concat([bom, rawBuf]))
+verifySanitizedBuild()
+
+// Ensure UTF-8 BOM on .nsi files for NSIS 3 Unicode parser
+for (const nsi of [UNINST_NSI_PATH, NSI_PATH]) {
+  const rawBuf = fs.readFileSync(nsi)
+  if (!(rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf)) {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf])
+    fs.writeFileSync(nsi, Buffer.concat([bom, rawBuf]))
+  }
 }
 
 const makensis = findMakensis()
+console.log(`Building root uninstaller (uninstall.exe) using: ${makensis}`)
+execFileSync(makensis, ['/V2', UNINST_NSI_PATH], { cwd: path.dirname(UNINST_NSI_PATH), stdio: 'inherit' })
+if (!fs.existsSync(UNINST_OUT_EXE)) {
+  console.error(`Expected root uninstaller not found: ${UNINST_OUT_EXE}`)
+  process.exit(1)
+}
+
 console.log(`Building custom Aurora installer using: ${makensis}`)
 execFileSync(makensis, ['/V2', NSI_PATH], { cwd: path.dirname(NSI_PATH), stdio: 'inherit' })
 

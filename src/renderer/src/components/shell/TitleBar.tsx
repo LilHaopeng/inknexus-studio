@@ -15,12 +15,19 @@ import {
   X
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { parseModelEffortVariant } from '@shared/model-families'
+import {
+  clampReasoningLevel,
+  groupModelsByFamily,
+  parseModelEffortVariant
+} from '@shared/model-families'
+import { deriveActiveWorksFromSessions } from '@shared/workspace-activity'
 import { useStudioStore } from '../../store/useStudioStore'
+import { useI18n } from '../../i18n'
 
 interface TitleBarProps {
   onOpenExport?: () => void
   onOpenVersions?: () => void
+  onOpenOnboarding?: () => void
 }
 
 const SingleSquareIcon: React.FC = () => (
@@ -36,14 +43,19 @@ const DoubleSquareRestoreIcon: React.FC = () => (
   </svg>
 )
 
-export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions }) => {
+export const TitleBar: React.FC<TitleBarProps> = ({
+  onOpenExport,
+  onOpenVersions,
+  onOpenOnboarding
+}) => {
   const {
     page,
     activeProject,
     config,
     setConfig,
-    swarmJobs,
     activeWorks,
+    agentSessions,
+    projects,
     setPage,
     agentSelection,
     setAgentSelection,
@@ -52,6 +64,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
     setLocalAgents,
     apiConfigs
   } = useStudioStore()
+  const { t } = useI18n()
   const [maximized, setMaximized] = useState(false)
   const [connOpen, setConnOpen] = useState(false)
   const popoverRef = useRef<HTMLDivElement>(null)
@@ -71,13 +84,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
     return () => document.removeEventListener('mousedown', onOutside)
   }, [connOpen])
 
-  const runningLive = Object.values(activeWorks).filter((w) => w.stage !== 'idle').length
-  const runningSwarm =
-    swarmJobs.filter((j) =>
-      ['queued', 'writing', 'linting', 'self_review', 'review_round_1', 'revising_1', 'review_round_2', 'revising_2'].includes(
-        j.stage
-      )
-    ).length + runningLive
+  const runningSwarm = deriveActiveWorksFromSessions(
+    agentSessions,
+    projects,
+    activeWorks
+  ).filter((w) => w.stage !== 'idle').length
 
   const isDark =
     config?.theme === 'aurora-dark' ||
@@ -133,11 +144,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
               <span>正在探测本地引擎...</span>
             ) : isConnected ? (
               <>
-                <span>本地工作空间已连接 ·</span>
+                <span>{activeApi ? 'API 已连接 ·' : 'CLI 已连接 ·'}</span>
                 <strong className="font-medium text-text-primary">{activeEngineLabel}</strong>
               </>
             ) : (
-              <span className="font-medium text-warning">未连接 AI 引擎 · 点击配置</span>
+              <span className="font-medium text-warning">API/CLI 未连接</span>
             )}
             <ChevronDown className="h-3.5 w-3.5 text-text-muted" />
           </button>
@@ -156,7 +167,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                     setLocalAgents(list)
                     toast.success('已刷新本地 Agent 连接状态')
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] text-text-secondary hover:border-accent hover:text-accent"
+                  className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-xs text-text-secondary hover:border-accent hover:text-accent"
                 >
                   <RefreshCw className="h-3 w-3" />
                   刷新检测
@@ -165,9 +176,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
 
               <div className="space-y-3 text-xs">
                 <div>
-                  <div className="mb-1.5 text-[11px] font-medium text-text-muted">已检测到本地 CLI（{availableLocals.length}）</div>
+                  <div className="mb-1.5 text-xs font-medium text-text-muted">已检测到本地 CLI（{availableLocals.length}）</div>
                   {availableLocals.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-border p-2.5 text-[11px] text-text-muted">
+                    <div className="rounded-xl border border-dashed border-border p-2.5 text-xs text-text-muted">
                       未检测到可用的本地 CLI，请安装或在设置中查看外部 Agent 自动对接说明。
                     </div>
                   ) : (
@@ -179,13 +190,28 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                             key={a.id}
                             type="button"
                             onClick={() => {
-                              const nextModel = parseModelEffortVariant(a.models[0] || '').baseId
+                              const families = groupModelsByFamily(a.models ?? [], a.supportedReasoning, {
+                                backendId: a.id,
+                                modelReasoningMap: a.modelReasoningMap,
+                                userOverrides: config?.modelReasoningOverrides
+                              })
+                              const firstFam = families[0]
+                              const nextModel = firstFam?.baseId || parseModelEffortVariant(a.models[0] || '').baseId
+                              const clampedReasoning = clampReasoningLevel(
+                                agentSelection.reasoning,
+                                firstFam?.supportedLevels ?? a.supportedReasoning
+                              )
                               setAgentSelection({
                                 backendId: a.id,
                                 model: nextModel,
-                                reasoning: agentSelection.reasoning
+                                reasoning: clampedReasoning,
+                                contextWindowOverride: config?.cliContextWindows?.[a.id]
                               })
-                              void window.inknexus.config.save({ defaultAgentId: a.id, defaultModel: nextModel })
+                              void window.inknexus.config.save({
+                                defaultAgentId: a.id,
+                                defaultModel: nextModel,
+                                defaultReasoning: clampedReasoning
+                              })
                               toast.success(`已切换主控引擎至 ${a.name}`)
                               setConnOpen(false)
                             }}
@@ -198,8 +224,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                             <span className="truncate">{a.name}</span>
                             {active ? (
                               <Check className="h-3.5 w-3.5 shrink-0" />
+                            ) : a.authState === 'authenticated' ? (
+                              <span className="shrink-0 rounded-full bg-success-soft px-1.5 py-0.5 text-[0.65rem] font-medium text-success">
+                                已登录
+                              </span>
+                            ) : a.authState === 'needs-login' ? (
+                              <span className="shrink-0 rounded-full bg-warning-soft px-1.5 py-0.5 text-[0.65rem] font-medium text-warning">
+                                需登录
+                              </span>
                             ) : (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent/70" />
                             )}
                           </button>
                         )
@@ -209,11 +243,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                 </div>
 
                 <div>
-                  <div className="mb-1.5 text-[11px] font-medium text-text-muted">
+                  <div className="mb-1.5 text-xs font-medium text-text-muted">
                     已配置 API 供应商（{configuredApis.length}）
                   </div>
                   {configuredApis.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-border p-2.5 text-[11px] text-text-muted">
+                    <div className="rounded-xl border border-dashed border-border p-2.5 text-xs text-text-muted">
                       暂未填写 API Key，请前往设置填写 Key 后自动启用。
                     </div>
                   ) : (
@@ -225,13 +259,34 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                             key={api.presetId}
                             type="button"
                             onClick={() => {
-                              const nextModel = parseModelEffortVariant(api.models[0] || '').baseId
+                              const families = groupModelsByFamily(
+                                api.models ?? [],
+                                api.supportedReasoning,
+                                {
+                                  backendId: api.presetId,
+                                  modelReasoningMap: api.modelReasoningMap,
+                                  userOverrides: config?.modelReasoningOverrides,
+                                  presetThinkingSupport: api.thinkingSupport,
+                                  providerCustomReasoning: api.customSupportedReasoning
+                                }
+                              )
+                              const firstFam = families[0]
+                              const nextModel = firstFam?.baseId || parseModelEffortVariant(api.models[0] || '').baseId
+                              const clampedReasoning = clampReasoningLevel(
+                                agentSelection.reasoning,
+                                firstFam?.supportedLevels ?? api.supportedReasoning ?? ['off', 'low', 'medium', 'high']
+                              )
                               setAgentSelection({
                                 backendId: api.presetId,
                                 model: nextModel,
-                                reasoning: agentSelection.reasoning
+                                reasoning: clampedReasoning,
+                                contextWindowOverride: config?.cliContextWindows?.[api.presetId]
                               })
-                              void window.inknexus.config.save({ defaultAgentId: api.presetId, defaultModel: nextModel })
+                              void window.inknexus.config.save({
+                                defaultAgentId: api.presetId,
+                                defaultModel: nextModel,
+                                defaultReasoning: clampedReasoning
+                              })
                               toast.success(`已切换主控引擎至 ${api.name}`)
                               setConnOpen(false)
                             }}
@@ -250,14 +305,29 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
                   )}
                 </div>
 
-                <div className="flex justify-end border-t border-border/60 pt-2">
+                <div className="flex items-center justify-between border-t border-border/60 pt-2">
+                  {onOpenOnboarding ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConnOpen(false)
+                        onOpenOnboarding()
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-text-secondary hover:text-accent"
+                    >
+                      <Sparkles className="h-3 w-3 text-accent" />
+                      30 秒连接向导
+                    </button>
+                  ) : (
+                    <span />
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       setConnOpen(false)
                       setPage('settings')
                     }}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
                   >
                     <Settings className="h-3 w-3" />
                     管理本地 Agent 与 API 供应商 →
@@ -294,13 +364,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onOpenExport, onOpenVersions
         <button
           type="button"
           onClick={() => setPage('swarm')}
-          title="查看正在工作的小说与任务"
+          title={t('workspace.subtitle')}
           className="relative inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 text-xs text-text-secondary transition hover:border-accent/40 hover:text-text-primary"
         >
           <Bell className="h-3.5 w-3.5" />
-          <span>工作区</span>
+          <span>{t('nav.workspace')}</span>
           {runningSwarm > 0 && (
-            <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-on-accent">
+            <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-accent px-1 text-[0.75rem] font-semibold text-on-accent">
               {runningSwarm}
             </span>
           )}

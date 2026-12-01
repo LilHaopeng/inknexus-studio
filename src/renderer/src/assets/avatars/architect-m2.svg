@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="bg-architect-m2" x1="15" y1="12" x2="111" y2="119" gradientUnits="userSpaceOnUse"><stop stop-color="#ece6fb"/><stop offset="1" stop-color="#dff3ef"/></linearGradient>
+    <linearGradient id="skin-architect-m2" x1="45" y1="26" x2="75" y2="101" gradientUnits="userSpaceOnUse"><stop stop-color="#ffead9"/><stop offset="1" stop-color="#f1bda4"/></linearGradient>
+    <linearGradient id="hair-architect-m2" x1="38" y1="20" x2="89" y2="99" gradientUnits="userSpaceOnUse"><stop stop-color="#9b86aa"/><stop offset="1" stop-color="#695372"/></linearGradient>
+    <linearGradient id="shirt-architect-m2" x1="43" y1="94" x2="89" y2="130" gradientUnits="userSpaceOnUse"><stop stop-color="#718e9b"/><stop offset="1" stop-color="#4e7078"/></linearGradient>
+    <linearGradient id="accent-architect-m2" x1="80" y1="20" x2="103" y2="119" gradientUnits="userSpaceOnUse"><stop stop-color="#fff3c9"/><stop offset="1" stop-color="#bda9e4"/></linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="62" fill="url(#bg-architect-m2)"/>
+  <ellipse cx="94" cy="52" rx="26" ry="34" fill="#fff" opacity=".16"/>
+  <circle cx="18" cy="92" r="2.2" fill="#fff8e9" opacity=".8"/>
+  <circle cx="108" cy="77" r="1.8" fill="#bda9e4" opacity=".65"/>
+  <polygon points="106.0,23.6 106.9,25.8 109.2,25.9 107.5,27.5 108.0,29.8 106.0,28.5 104.0,29.8 104.5,27.5 102.8,25.9 105.1,25.8" fill="#fff7de" stroke="#493a48" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M30 69 C22 56 26 38 36 28 C47 17 70 17 85 24 C99 31 102 47 97 62 L90 78 L83 74 L44 79 L37 91 Z" fill="url(#hair-architect-m2)" stroke="#493a48" stroke-width="2.6" stroke-linejoin="round"/>
+  
+  <ellipse cx="31" cy="66" rx="5.2" ry="8" fill="url(#skin-architect-m2)" stroke="#493a48" stroke-width="2"/>
+  <ellipse cx="97" cy="66" rx="5.2" ry="8" fill="url(#skin-architect-m2)" stroke="#493a48" stroke-width="2"/>
+  <path d="M20 128 C22 108 32 97 47 93 L54 89 L74 89 L82 93 C98 97 107 108 109 128 Z" fill="url(#shirt-architect-m2)" stroke="#493a48" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M53 88 L53 101 Q64 109 75 101 L75 88" fill="url(#skin-architect-m2)" stroke="#493a48" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M48 94 L63 106 L56 113 L43 98 Z M80 94 L65 106 L72 113 L85 98 Z" fill="#fff4e9" fill-opacity=".86" stroke="#493a48" stroke-width="1.7" stroke-linejoin="round"/>
+  <ellipse cx="64" cy="62" rx="33" ry="39" fill="url(#skin-architect-m2)" stroke="#493a48" stroke-width="2.6"/>
+  <path d="M29 55 C26 42 34 29 45 24 C57 18 73 20 86 30 C76 27 69 30 63 35 Q70 41 72 48 Q60 42 51 48 Q42 55 29 55 Z" fill="url(#hair-architect-m2)" stroke="#493a48" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M41 31 Q52 23 64 25" fill="none" stroke="#fff5e7" stroke-width="2" stroke-linecap="round" opacity=".82"/>
+  <path d="M80 27 Q85 23 90 27 L99 24 L99 40 L90 43 L80 40 Z" fill="#fff0ce" stroke="#493a48" stroke-width="1.5" stroke-linejoin="round"/><path d="M86 26 L86 41 M93 26 L93 42 M82 35 Q88 31 96 35" fill="none" stroke="url(#accent-architect-m2)" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M44 63 Q50 58 56 63" fill="none" stroke="#493a48" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M72 63 Q78 58 84 63" fill="none" stroke="#493a48" stroke-width="1.5" stroke-linecap="round"/>
+  <ellipse cx="50" cy="67" rx="4.4" ry="6.2" fill="#3e3449"/><ellipse cx="78" cy="67" rx="4.4" ry="6.2" fill="#3e3449"/>
+  <ellipse cx="51.3" cy="64.8" rx="1.55" ry="2" fill="#fff"/><ellipse cx="79.3" cy="64.8" rx="1.55" ry="2" fill="#fff"/>
+  
+  <ellipse cx="41" cy="76" rx="5.2" ry="2.8" fill="#ed9b9d" opacity=".43"/><ellipse cx="87" cy="76" rx="5.2" ry="2.8" fill="#ed9b9d" opacity=".43"/>
+  <path d="M60 79 Q64 82 68 79" fill="none" stroke="#8f5860" stroke-width="2" stroke-linecap="round"/>
+  <g transform="translate(91 101)"><path d="M2 2 Q1 -1 5 0 L19 2 L19 16 L5 14 Q1 15 2 12 Z" fill="#fff0d4" stroke="#493a48" stroke-width="1.5"/><path d="M6 5 L15 6 M6 9 L14 10" stroke="url(#accent-architect-m2)" stroke-width="1.3" stroke-linecap="round"/><circle cx="4" cy="2" r="2" fill="url(#accent-architect-m2)"/></g>
+  <path d="M34 119 Q42 112 49 112 M79 112 Q88 113 95 120" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" opacity=".42"/>
+</svg>

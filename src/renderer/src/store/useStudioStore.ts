@@ -5,6 +5,8 @@ import type {
   AgentCommsMessage,
   AgentRoleId,
   AgentSelection,
+  AgentSessionRecord,
+  AgentTelemetrySnapshot,
   AnnotationThread,
   ApiProviderConfig,
   AppConfig,
@@ -12,18 +14,76 @@ import type {
   AppUpdateInfo,
   AssetNode,
   ChatMessage,
+  ChatToolLogItem,
   ContextSlice,
   DiffProposal,
   LintReport,
+  PendingAppUpdate,
   PreComposedPrompt,
   ProjectSummary,
   ReviewHistoryEntry,
   ReviewMode,
   SkillRegistryItem,
-  SwarmJob
+  SwarmJob,
+  SwarmMemberRole,
+  WorkflowStepRecord
 } from '@shared/types'
+import {
+  resolveLiveTelemetryOnSessionsReplace,
+  resolveRememberedSessionSelection,
+  shouldSyncTelemetryOnSessionUpsert
+} from '@shared/context-window'
 
-export type NavPage = 'home' | 'projects' | 'swarm' | 'radar' | 'settings' | 'workbench'
+export { resolveRememberedSessionSelection }
+
+const ACK_RIGHT_SIDEBAR_STORAGE_KEY = 'inknexus:right-sidebar-ack-sessions'
+const MAX_ACK_RIGHT_SIDEBAR_SESSIONS = 200
+
+function loadAcknowledgedRightSidebarSessions(): Record<string, boolean> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(ACK_RIGHT_SIDEBAR_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const entries = Object.entries(parsed as Record<string, unknown>)
+      .filter(([k, v]) => Boolean(k) && v === true)
+      .slice(-MAX_ACK_RIGHT_SIDEBAR_SESSIONS)
+    return Object.fromEntries(entries.map(([k]) => [k, true]))
+  } catch {
+    return {}
+  }
+}
+
+function saveAcknowledgedRightSidebarSessions(map: Record<string, boolean>): void {
+  if (typeof window === 'undefined') return
+  try {
+    const keys = Object.keys(map).filter((k) => map[k] === true)
+    const trimmed = keys.slice(-MAX_ACK_RIGHT_SIDEBAR_SESSIONS)
+    const compactMap: Record<string, boolean> = {}
+    for (const k of trimmed) {
+      compactMap[k] = true
+    }
+    window.localStorage.setItem(ACK_RIGHT_SIDEBAR_STORAGE_KEY, JSON.stringify(compactMap))
+  } catch {
+    // Ignore storage quota or private-mode access errors
+  }
+}
+
+export type NavPage = 'home' | 'projects' | 'swarm' | 'settings' | 'workbench'
+export type AgentHomeRightTab = 'crew' | 'editor'
+
+export interface PendingAnnotationHandoff {
+  projectRoot: string
+  relPath: string
+  annotations: AnnotationThread[]
+}
+
+export interface PendingShelfLaunch {
+  title: string
+  prompt: string
+  projectRoots?: string[]
+}
 
 interface OpenDocTab {
   relPath: string
@@ -50,10 +110,17 @@ interface StudioState {
   preComposedPrompt: PreComposedPrompt | null
   chatMessages: ChatMessage[]
   isGenerating: boolean
+  streamingSessionId: string | null
   activeRequestId: string | null
   streamingText: string
   streamingThinking: string
   statusText: string
+  streamingStartedAt: number | null
+  streamingStepStartedAt: number | null
+  streamingToolLogs: ChatToolLogItem[]
+  streamingWorkflowSteps: WorkflowStepRecord[]
+  streamingMemberRole: SwarmMemberRole | null
+  streamingMemberName: string | null
   reviewMode: ReviewMode
   reviewModeConfirmed: boolean
   agentSelection: AgentSelection
@@ -69,10 +136,24 @@ interface StudioState {
   startupAppUpdate: import('@shared/types').AppUpdateInfo | null
   startupUpdatableSkills: SkillRegistryItem[]
   updateBannerDismissed: boolean
+  pendingAppUpdate: PendingAppUpdate | null
+  appUpdateDownloadStatus: 'idle' | 'downloading' | 'ready' | 'error'
+  appUpdateProgress: { percent: number; label: string } | null
+  updatingAllSkills: boolean
+  skillsUpdatedNotice: string | null
   appInfo: { version: string; author: string; repoUrl: string; authorUrl: string }
   swarmJobs: SwarmJob[]
   storageReport: AppDataStorageReport | null
   externalChangedRelPath: string | null
+  agentSessions: AgentSessionRecord[]
+  activeAgentSessionId: string | null
+  agentHomeRightTab: AgentHomeRightTab
+  agentHomeRightOpen: boolean
+  agentHomeRightUnread: boolean
+  agentHomeRightAcknowledgedSessions: Record<string, boolean>
+  liveTelemetry: AgentTelemetrySnapshot | null
+  pendingAnnotationHandoff: PendingAnnotationHandoff | null
+  pendingShelfLaunch: PendingShelfLaunch | null
 
   setPage: (page: NavPage) => void
   setConfig: (config: AppConfig) => void
@@ -93,7 +174,31 @@ interface StudioState {
   setChatMessages: (msgs: ChatMessage[]) => void
   appendChatMessage: (msg: ChatMessage) => void
   updateChatMessage: (id: string, patch: Partial<ChatMessage>) => void
-  setStreamingState: (patch: Partial<Pick<StudioState, 'isGenerating' | 'activeRequestId' | 'streamingText' | 'streamingThinking' | 'statusText'>>) => void
+  setStreamingState: (
+    patch: Partial<
+      Pick<
+        StudioState,
+        | 'isGenerating'
+        | 'streamingSessionId'
+        | 'activeRequestId'
+        | 'streamingText'
+        | 'streamingThinking'
+        | 'statusText'
+        | 'streamingStartedAt'
+        | 'streamingStepStartedAt'
+        | 'streamingToolLogs'
+        | 'streamingWorkflowSteps'
+        | 'streamingMemberRole'
+        | 'streamingMemberName'
+      >
+    >
+  ) => void
+  appendOrUpdateStreamingToolLog: (entry: {
+    toolCallId?: string
+    toolName: string
+    detail: string
+    status?: 'running' | 'done' | 'error'
+  }) => void
   setReviewMode: (mode: ReviewMode, confirmed?: boolean) => void
   setAgentSelection: (sel: AgentSelection) => void
   setAgentsDiscovered: (discovered: boolean) => void
@@ -108,10 +213,28 @@ interface StudioState {
   setSkillRegistry: (list: SkillRegistryItem[]) => void
   setStartupUpdateInfo: (appUpdate: AppUpdateInfo | null, skills?: SkillRegistryItem[]) => void
   dismissUpdateBanner: () => void
+  setPendingAppUpdate: (pending: PendingAppUpdate | null) => void
+  setAppUpdateDownloadState: (
+    status: 'idle' | 'downloading' | 'ready' | 'error',
+    progress?: { percent: number; label: string } | null
+  ) => void
+  setUpdatingAllSkills: (updating: boolean) => void
+  setSkillsUpdatedNotice: (notice: string | null) => void
+  clearUpdatableSkills: () => void
   setAppInfo: (info: { version: string; author: string; repoUrl: string; authorUrl?: string }) => void
   setSwarmJobs: (jobs: SwarmJob[]) => void
   setStorageReport: (report: AppDataStorageReport | null) => void
   setExternalChangedRelPath: (relPath: string | null) => void
+  setAgentSessions: (sessions: AgentSessionRecord[]) => void
+  upsertAgentSession: (session: AgentSessionRecord) => void
+  removeAgentSession: (id: string) => void
+  setActiveAgentSessionId: (id: string | null) => void
+  setAgentHomeRightTab: (tab: AgentHomeRightTab) => void
+  setAgentHomeRightOpen: (open: boolean) => void
+  setAgentHomeRightUnread: (unread: boolean) => void
+  setLiveTelemetry: (telemetry: AgentTelemetrySnapshot | null) => void
+  setPendingAnnotationHandoff: (handoff: PendingAnnotationHandoff | null) => void
+  setPendingShelfLaunch: (launch: PendingShelfLaunch | null) => void
 }
 
 export const useStudioStore = create<StudioState>((set, get) => ({
@@ -130,10 +253,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   preComposedPrompt: null,
   chatMessages: [],
   isGenerating: false,
+  streamingSessionId: null,
   activeRequestId: null,
   streamingText: '',
   streamingThinking: '',
   statusText: '',
+  streamingStartedAt: null,
+  streamingStepStartedAt: null,
+  streamingToolLogs: [],
+  streamingWorkflowSteps: [],
+  streamingMemberRole: null,
+  streamingMemberName: null,
   reviewMode: 'single',
   reviewModeConfirmed: false,
   agentSelection: {
@@ -153,8 +283,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   startupAppUpdate: null,
   startupUpdatableSkills: [],
   updateBannerDismissed: false,
+  pendingAppUpdate: null,
+  appUpdateDownloadStatus: 'idle',
+  appUpdateProgress: null,
+  updatingAllSkills: false,
+  skillsUpdatedNotice: null,
   appInfo: {
-    version: '1.0.2',
+    version: '2.1.6',
     author: '@LilHaopeng',
     repoUrl: 'https://github.com/LilHaopeng/inknexus-studio',
     authorUrl: 'https://github.com/LilHaopeng'
@@ -162,6 +297,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   swarmJobs: [],
   storageReport: null,
   externalChangedRelPath: null,
+  agentSessions: [],
+  activeAgentSessionId: null,
+  agentHomeRightTab: 'crew',
+  agentHomeRightOpen: false,
+  agentHomeRightUnread: false,
+  agentHomeRightAcknowledgedSessions: loadAcknowledgedRightSidebarSessions(),
+  liveTelemetry: null,
+  pendingAnnotationHandoff: null,
+  pendingShelfLaunch: null,
 
   setPage: (page) => set({ page }),
   setConfig: (config) => set({ config }),
@@ -217,6 +361,50 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       chatMessages: s.chatMessages.map((m) => (m.id === id ? { ...m, ...patch } : m))
     })),
   setStreamingState: (patch) => set((s) => ({ ...s, ...patch })),
+  appendOrUpdateStreamingToolLog: (entry) =>
+    set((s) => {
+      const now = Date.now()
+      const prev = s.streamingToolLogs
+      let idx = -1
+      if (entry.toolCallId) {
+        idx = prev.findIndex((item) => item.id === entry.toolCallId)
+      }
+      if (idx === -1 && (entry.status === 'done' || entry.status === 'error')) {
+        for (let i = prev.length - 1; i >= 0; i--) {
+          if (prev[i].toolName === entry.toolName && prev[i].status === 'running') {
+            idx = i
+            break
+          }
+        }
+      }
+      if (idx >= 0) {
+        const next = prev.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                detail: entry.detail || item.detail,
+                status: entry.status ?? item.status,
+                ...(entry.status === 'done' || entry.status === 'error'
+                  ? { finishedAt: now }
+                  : {})
+              }
+            : item
+        )
+        return { streamingToolLogs: next }
+      }
+      return {
+        streamingToolLogs: [
+          ...prev,
+          {
+            id: entry.toolCallId,
+            toolName: entry.toolName,
+            detail: entry.detail,
+            status: entry.status ?? 'running',
+            startedAt: now
+          }
+        ].slice(-40)
+      }
+    }),
   setReviewMode: (reviewMode, confirmed) =>
     set((s) => ({
       reviewMode,
@@ -292,6 +480,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       startupUpdatableSkills: skills ?? s.startupUpdatableSkills
     })),
   dismissUpdateBanner: () => set({ updateBannerDismissed: true }),
+  setPendingAppUpdate: (pendingAppUpdate) =>
+    set({
+      pendingAppUpdate,
+      appUpdateDownloadStatus: pendingAppUpdate ? 'ready' : 'idle'
+    }),
+  setAppUpdateDownloadState: (appUpdateDownloadStatus, appUpdateProgress) =>
+    set((s) => ({
+      appUpdateDownloadStatus,
+      appUpdateProgress: appUpdateProgress !== undefined ? appUpdateProgress : s.appUpdateProgress
+    })),
+  setUpdatingAllSkills: (updatingAllSkills) => set({ updatingAllSkills }),
+  setSkillsUpdatedNotice: (skillsUpdatedNotice) => set({ skillsUpdatedNotice }),
+  clearUpdatableSkills: () => set({ startupUpdatableSkills: [] }),
   setAppInfo: (info) =>
     set({
       appInfo: {
@@ -301,5 +502,116 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }),
   setSwarmJobs: (swarmJobs) => set({ swarmJobs }),
   setStorageReport: (storageReport) => set({ storageReport }),
-  setExternalChangedRelPath: (externalChangedRelPath) => set({ externalChangedRelPath })
+  setExternalChangedRelPath: (externalChangedRelPath) => set({ externalChangedRelPath }),
+  setAgentSessions: (agentSessions) =>
+    set((s) => {
+      const sorted = [...agentSessions].sort((a, b) => b.updatedAt - a.updatedAt)
+      const activeStillExists =
+        s.activeAgentSessionId && sorted.some((item) => item.id === s.activeAgentSessionId)
+      const nextActiveId = activeStillExists ? s.activeAgentSessionId : sorted[0]?.id ?? null
+      const activeSession = sorted.find((item) => item.id === nextActiveId)
+      const shouldSyncSelection =
+        Boolean(activeSession?.coordinatorSelection?.backendId) &&
+        (nextActiveId !== s.activeAgentSessionId || !s.agentSelection.backendId)
+      return {
+        agentSessions: sorted,
+        activeAgentSessionId: nextActiveId,
+        ...(shouldSyncSelection
+          ? {
+              agentSelection: resolveRememberedSessionSelection(
+                activeSession?.coordinatorSelection,
+                s.localAgents,
+                s.apiConfigs,
+                s.agentSelection
+              )
+            }
+          : {}),
+        liveTelemetry: resolveLiveTelemetryOnSessionsReplace({
+          prevActiveId: s.activeAgentSessionId,
+          nextActiveId,
+          nextActiveTelemetry: activeSession?.telemetry ?? null,
+          currentLive: s.liveTelemetry
+        })
+      }
+    }),
+  upsertAgentSession: (session) =>
+    set((s) => {
+      const exists = s.agentSessions.some((item) => item.id === session.id)
+      const merged = exists
+        ? s.agentSessions.map((item) => (item.id === session.id ? session : item))
+        : [session, ...s.agentSessions]
+      const sorted = [...merged].sort((a, b) => b.updatedAt - a.updatedAt)
+      const shouldSyncTelemetry = shouldSyncTelemetryOnSessionUpsert({
+        activeSessionId: s.activeAgentSessionId,
+        upsertedSessionId: session.id,
+        upsertedTelemetry: session.telemetry,
+        currentLive: s.liveTelemetry
+      })
+      return {
+        agentSessions: sorted,
+        ...(shouldSyncTelemetry ? { liveTelemetry: session.telemetry } : {})
+      }
+    }),
+  removeAgentSession: (id) =>
+    set((s) => {
+      const next = s.agentSessions.filter((item) => item.id !== id)
+      const nextActiveId =
+        s.activeAgentSessionId === id ? next[0]?.id ?? null : s.activeAgentSessionId
+      const nextActive = next.find((item) => item.id === nextActiveId)
+      let nextAck = s.agentHomeRightAcknowledgedSessions
+      if (id in nextAck) {
+        nextAck = { ...nextAck }
+        delete nextAck[id]
+        saveAcknowledgedRightSidebarSessions(nextAck)
+      }
+      return {
+        agentSessions: next,
+        activeAgentSessionId: nextActiveId,
+        agentHomeRightAcknowledgedSessions: nextAck,
+        liveTelemetry: nextActive?.telemetry ?? null
+      }
+    }),
+  setActiveAgentSessionId: (activeAgentSessionId) =>
+    set((s) => {
+      const target = s.agentSessions.find((item) => item.id === activeAgentSessionId)
+      let nextAck = s.agentHomeRightAcknowledgedSessions
+      if (s.agentHomeRightOpen && activeAgentSessionId && !nextAck[activeAgentSessionId]) {
+        nextAck = { ...nextAck, [activeAgentSessionId]: true }
+        saveAcknowledgedRightSidebarSessions(nextAck)
+      }
+      return {
+        activeAgentSessionId,
+        agentHomeRightUnread: false,
+        agentHomeRightAcknowledgedSessions: nextAck,
+        agentSelection: resolveRememberedSessionSelection(
+          target?.coordinatorSelection,
+          s.localAgents,
+          s.apiConfigs,
+          s.agentSelection
+        ),
+        liveTelemetry: target?.telemetry ?? null
+      }
+    }),
+  setAgentHomeRightTab: (agentHomeRightTab) => set({ agentHomeRightTab }),
+  setAgentHomeRightOpen: (agentHomeRightOpen) =>
+    set((s) => {
+      let nextAck = s.agentHomeRightAcknowledgedSessions
+      if (
+        agentHomeRightOpen &&
+        s.activeAgentSessionId &&
+        !nextAck[s.activeAgentSessionId]
+      ) {
+        nextAck = { ...nextAck, [s.activeAgentSessionId]: true }
+        saveAcknowledgedRightSidebarSessions(nextAck)
+      }
+      return {
+        agentHomeRightOpen,
+        agentHomeRightUnread: agentHomeRightOpen ? false : s.agentHomeRightUnread,
+        agentHomeRightAcknowledgedSessions: nextAck
+      }
+    }),
+  setAgentHomeRightUnread: (agentHomeRightUnread) => set({ agentHomeRightUnread }),
+  setLiveTelemetry: (liveTelemetry) => set({ liveTelemetry }),
+  setPendingAnnotationHandoff: (pendingAnnotationHandoff) => set({ pendingAnnotationHandoff }),
+  setPendingShelfLaunch: (pendingShelfLaunch) => set({ pendingShelfLaunch })
 }))

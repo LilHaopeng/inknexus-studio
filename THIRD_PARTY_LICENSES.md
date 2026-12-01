@@ -1,7 +1,7 @@
 # 墨枢 · InkNexus Studio — 开源许可声明 (Open Source & Third-Party Licenses)
 
 本软件（**InkNexus Studio**）由 **@LilHaopeng** 基于 **MIT License** 开源发布（项目地址：https://github.com/LilHaopeng/inknexus-studio）。  
-本软件内集成的创作用 Skill 规范库与第三方开源依赖均遵循 **MIT / Apache-2.0 / BSD-2-Clause / ISC** 等商用友好协议，未引入任何 GPL / AGPL 传染性协议或闭源商业付费扩展（如 Tiptap Pro）。
+本软件内集成的创作用 Skill 规范库与第三方开源依赖均遵循 **MIT / Apache-2.0 / BSD-2-Clause / ISC** 等商用友好协议。
 
 ---
 
@@ -14,6 +14,7 @@
 | **story-outline-architect** | @LilHaopeng | MIT | 长篇多线大纲、剧情段与因果追踪 Skill | https://github.com/LilHaopeng/story-outline-architect |
 | **story-prose-writer** | @LilHaopeng | MIT | 长篇正文撰写、审校与 Docx/Txt 导出 Skill | https://github.com/LilHaopeng/story-prose-writer |
 | **webnovel-short-studio** | @LilHaopeng | MIT | 高概念短篇网文工作室 Skill | https://github.com/LilHaopeng/webnovel-short-studio |
+| **webnovel-long-studio** | @LilHaopeng | MIT | 商业连载长篇网文防崩文创作 Skill | https://github.com/LilHaopeng/webnovel-long-studio |
 | **webnovel-market-radar** | @LilHaopeng | MIT | 市场扫榜雷达与多期趋势分析 Skill | https://github.com/LilHaopeng/webnovel-market-radar |
 | **ai-drama-script-studio** | @LilHaopeng | MIT | AI 短剧 / 漫剧 / 沙雕剧编剧与分镜 Skill | https://github.com/LilHaopeng/ai-drama-script-studio |
 
@@ -23,6 +24,8 @@
 
 | 组件名称 | 协议 | 用途说明 | 项目地址 |
 |---|---|---|---|
+| **DeepSeek Harness (`@deepseek-ai/cordis`, `@deepseek-ai/dsh-sdk-client`)** | MIT | 基于 DeepSeek Harness (DSH) 开源 Cordis 插件内核与 SDK 协议构建，承担插件生命周期、工作区围栏与 Swarm 多智能体调度（遵循 DSH `BRAND_GUIDELINES.zh.md`） | https://github.com/deepseek-ai/deepseek-harness |
+| **JSZip** | MIT | 完整作品工程 `.zip` 打包导出、备份与规范迁移导入 | https://github.com/Stuk/jszip |
 | **Electron** | MIT | 跨平台桌面应用运行时外壳 | https://github.com/electron/electron |
 | **electron-vite / Vite** | MIT | 主进程/渲染进程构建与打包工具链 | https://github.com/alex8088/electron-vite |
 | **electron-builder** | MIT | Windows 安装包（NSIS）与便携版 `.exe` 打包 | https://github.com/electron-userland/electron-builder |
@@ -53,6 +56,7 @@
 
 - **iOfficeAI / AionUi**（Apache-2.0，https://github.com/iOfficeAI/AionUi）：参考其基于 Electron 自动探测本机多 CLI Agent 并统一桥接的设计思路。
 - **sereneinserenade / tiptap-comment-extension**（MIT，https://github.com/sereneinserenade/tiptap-comment-extension）：参考其基于 ProseMirror Mark 实现类 Google Docs / Word 批注锚点的数据模型设计。
+- **dsh-codex-effort-slider**（MIT，DeepSeek Harness 插件生态）：参考其推理等级滑条与紫色星尘能量动画设计。
 
 ---
 

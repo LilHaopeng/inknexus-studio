@@ -1,8 +1,10 @@
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import type { AgentBackendInfo, AgentBridgePaths, ReasoningLevel } from '@shared/types'
+import { getDefaultLoginCommandLabel } from '@shared/agent-connect'
+import { parseModelEffortVariant, REASONING_ORDER, sortReasoningLevels } from '@shared/model-families'
 
 export interface CustomAgentOverrideEntry {
   id: string
@@ -45,18 +47,26 @@ function execAsync(
   env?: NodeJS.ProcessEnv
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env },
-      (err, stdout, stderr) => {
-        resolve({
-          code: err ? 1 : 0,
-          stdout: stdout?.toString() ?? '',
-          stderr: stderr?.toString() ?? ''
-        })
-      }
-    )
+    try {
+      execFile(
+        cmd,
+        args,
+        { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env },
+        (err, stdout, stderr) => {
+          resolve({
+            code: err ? 1 : 0,
+            stdout: stdout?.toString() ?? '',
+            stderr: stderr?.toString() ?? ''
+          })
+        }
+      )
+    } catch (err) {
+      resolve({
+        code: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err)
+      })
+    }
   })
 }
 
@@ -149,15 +159,18 @@ async function execCmdOrBin(
   exePath: string,
   args: string[],
   timeoutMs = 12000,
-  extraEnv?: NodeJS.ProcessEnv
+  extraEnv?: NodeJS.ProcessEnv,
+  preserveProxy = false
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   if (/\.(mjs|js|cjs)$/i.test(exePath)) {
     const whereNode = await whereBinary(['node.exe'])
     const nodeExec = resolveNodeForScript(exePath, whereNode)
-    const env = sanitizeSocksEnv(process.env, { ...extraEnv, ...nodeExec.extraEnv })
+    const env = preserveProxy
+      ? { ...process.env, ...extraEnv, ...nodeExec.extraEnv }
+      : sanitizeSocksEnv(process.env, { ...extraEnv, ...nodeExec.extraEnv })
     return execAsync(nodeExec.cmd, [exePath, ...args], timeoutMs, env)
   }
-  const env = sanitizeSocksEnv(process.env, extraEnv)
+  const env = preserveProxy ? { ...process.env, ...(extraEnv ?? {}) } : sanitizeSocksEnv(process.env, extraEnv)
   if (/\.(cmd|bat)$/i.test(exePath)) {
     return execAsync('cmd.exe', ['/c', exePath, ...args], timeoutMs, env)
   }
@@ -179,6 +192,7 @@ export function getBridgePaths(appDataRoot: string): AgentBridgePaths {
   return {
     readmePath,
     configPath: path.join(appDataRoot, 'custom-agents.json'),
+    configDir: appDataRoot,
     installDir: execDir
   }
 }
@@ -209,7 +223,257 @@ export function loadCustomAgentOverrides(appDataRoot: string): CustomAgentOverri
   return Array.from(byId.values())
 }
 
-const ALL_FIVE_LEVELS: ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'max']
+const ALL_SIX_LEVELS: ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
+const VALID_SIX_LEVELS_SET = new Set<string>(REASONING_ORDER)
+
+export interface ParsedCodexModelsCache {
+  models: string[]
+  modelLabels: Record<string, string>
+  modelReasoningMap: Record<string, ReasoningLevel[]>
+  fromCache: boolean
+}
+
+export function parseCodexModelsCache(rawJson: string, configModel?: string): ParsedCodexModelsCache {
+  const models: string[] = []
+  const modelLabels: Record<string, string> = {}
+  const modelReasoningMap: Record<string, ReasoningLevel[]> = {}
+  const seen = new Set<string>()
+  const cleanCfgModel = (configModel || '').trim()
+
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      models?: Array<{
+        slug?: string
+        display_name?: string
+        visibility?: string
+        supported_in_api?: boolean
+        supported_reasoning_levels?: Array<string | { effort?: string }>
+      }>
+    }
+    const list = Array.isArray(parsed?.models) ? parsed.models : []
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      if (item.visibility === 'hide' || item.supported_in_api === false) continue
+      const slug = typeof item.slug === 'string' ? item.slug.trim() : ''
+      if (!slug || seen.has(slug)) continue
+      seen.add(slug)
+      models.push(slug)
+      if (typeof item.display_name === 'string' && item.display_name.trim()) {
+        modelLabels[slug] = item.display_name.trim()
+      }
+      if (Array.isArray(item.supported_reasoning_levels)) {
+        const levels = sortReasoningLevels(
+          item.supported_reasoning_levels
+            .map((entry) => (typeof entry === 'string' ? entry : entry?.effort ?? ''))
+            .map((s) => s.trim().toLowerCase())
+            .filter((s): s is ReasoningLevel => VALID_SIX_LEVELS_SET.has(s))
+        )
+        if (levels.length > 0) {
+          modelReasoningMap[slug] = levels
+        }
+      }
+    }
+  } catch {
+    // Fall back below if JSON is malformed
+  }
+
+  if (models.length === 0) {
+    const fallback = [
+      ...(cleanCfgModel ? [cleanCfgModel] : []),
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
+      'gpt-6.1-terra',
+      'gpt-5.6-sol',
+      'default'
+    ]
+    return {
+      models: Array.from(new Set(fallback)),
+      modelLabels,
+      modelReasoningMap,
+      fromCache: false
+    }
+  }
+
+  if (cleanCfgModel && cleanCfgModel !== 'default') {
+    const existingIdx = models.indexOf(cleanCfgModel)
+    if (existingIdx > 0) {
+      models.splice(existingIdx, 1)
+      models.unshift(cleanCfgModel)
+    } else if (existingIdx === -1) {
+      models.unshift(cleanCfgModel)
+    }
+  }
+
+  if (!models.includes('default')) {
+    models.push('default')
+  }
+  modelLabels.default = modelLabels.default || 'Default'
+  if (cleanCfgModel && modelReasoningMap[cleanCfgModel]) {
+    modelReasoningMap.default = modelReasoningMap[cleanCfgModel]
+  } else if (models[0] && modelReasoningMap[models[0]]) {
+    modelReasoningMap.default = modelReasoningMap[models[0]]
+  }
+
+  return {
+    models,
+    modelLabels,
+    modelReasoningMap,
+    fromCache: true
+  }
+}
+
+export interface LocalAuthDetectionResult {
+  authState: 'authenticated' | 'needs-login' | 'unknown'
+  authHint: string
+}
+
+/**
+ * Lightweight local credential/session indicator check (never reads secret contents or runs network probes).
+ */
+export function detectLocalAuthState(params: {
+  id: string
+  installed: boolean
+  modelsFetched?: boolean
+  homeDir?: string
+  env?: NodeJS.ProcessEnv
+  hasInkNexusDeepSeekKey?: boolean
+}): LocalAuthDetectionResult {
+  const { id, installed, modelsFetched = false } = params
+  if (!installed) {
+    return { authState: 'needs-login', authHint: '未在本机检测到 CLI 可执行文件' }
+  }
+  const home = params.homeDir ?? os.homedir()
+  const env = params.env ?? process.env
+
+  switch (id) {
+    case 'agy-cli':
+      return modelsFetched
+        ? { authState: 'authenticated', authHint: '已拉取到当前账号可用 AGY 模型列表' }
+        : { authState: 'needs-login', authHint: '已安装 AGY，需登录 Google 账号后拉取可用模型' }
+
+    case 'qoder-cn-cli':
+    case 'qoder-cli': {
+      if (modelsFetched) {
+        return { authState: 'authenticated', authHint: '已成功读取 Qoder 模型列表' }
+      }
+      const cfgDir = path.join(home, id === 'qoder-cn-cli' ? '.qoder-cn' : '.qoder')
+      if (fs.existsSync(cfgDir)) {
+        return { authState: 'unknown', authHint: '已发现配置目录，点击「连通测试」确认登录态' }
+      }
+      return { authState: 'needs-login', authHint: '请运行 /login 完成 Qoder 登录' }
+    }
+
+    case 'codex-cli': {
+      const hasEnv = Boolean(env.OPENAI_API_KEY?.trim())
+      const hasAuth = fs.existsSync(path.join(home, '.codex', 'auth.json'))
+      return hasEnv || hasAuth
+        ? { authState: 'authenticated', authHint: hasEnv ? '已配置 OPENAI_API_KEY' : '已检测到 ~/.codex 登录凭据' }
+        : { authState: 'needs-login', authHint: '请执行 codex login 登录 OpenAI 账号或配置 OPENAI_API_KEY' }
+    }
+
+    case 'claude-cli': {
+      const hasEnv = Boolean(env.ANTHROPIC_API_KEY?.trim())
+      const hasCred =
+        fs.existsSync(path.join(home, '.claude', '.credentials.json')) ||
+        fs.existsSync(path.join(home, '.claude.json'))
+      return hasEnv || hasCred
+        ? { authState: 'authenticated', authHint: hasEnv ? '已配置 ANTHROPIC_API_KEY' : '已检测到 Claude 登录会话' }
+        : { authState: 'needs-login', authHint: '请执行 claude /login 或配置 ANTHROPIC_API_KEY' }
+    }
+
+    case 'dsh-cli': {
+      if (Boolean(env.DEEPSEEK_API_KEY?.trim()) || params.hasInkNexusDeepSeekKey) {
+        return { authState: 'authenticated', authHint: 'DeepSeek API Key 已就绪（自动透传无头模式）' }
+      }
+      if (fs.existsSync(path.join(home, '.dsh', '.credentials.yaml'))) {
+        return {
+          authState: 'unknown',
+          authHint: '检测到 DSH 桌面凭据；若无头模式报未登录，建议在「API 供应商」填写 DeepSeek Key'
+        }
+      }
+      return { authState: 'needs-login', authHint: '请登录 DeepSeek Harness 或填写 DeepSeek 官方 API Key' }
+    }
+
+    case 'workbuddy-cn-cli':
+    case 'workbuddy-intl-cli': {
+      const hasCbCred =
+        fs.existsSync(path.join(home, '.codebuddy', 'credentials.json')) ||
+        fs.existsSync(path.join(home, '.codebuddy', '.credentials.json'))
+      if (hasCbCred) {
+        return { authState: 'authenticated', authHint: '已检测到 WorkBuddy CLI 登录凭据' }
+      }
+      const wbDir = path.join(home, id === 'workbuddy-cn-cli' ? '.workbuddy' : '.workbuddy-ai')
+      if (fs.existsSync(wbDir)) {
+        return {
+          authState: 'unknown',
+          authHint: '已关联桌面端目录；首次使用如提示未登录，请点击「一键登录」在终端运行 /login'
+        }
+      }
+      return { authState: 'needs-login', authHint: '请先在 WorkBuddy 登录或点击「一键登录」执行 /login' }
+    }
+
+    case 'gemini-cli': {
+      const hasEnv = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_GENAI_USE_VERTEXAI?.trim())
+      const hasOauth = fs.existsSync(path.join(home, '.gemini', 'oauth_creds.json'))
+      return hasEnv || hasOauth
+        ? { authState: 'authenticated', authHint: '已检测到 Gemini CLI 认证配置' }
+        : { authState: 'needs-login', authHint: '请先登录 Google 账号或配置 GEMINI_API_KEY' }
+    }
+
+    default:
+      return { authState: 'unknown', authHint: '外部自定义 CLI，点击「连通测试」验证' }
+  }
+}
+
+export function buildCliLoginLaunchSpec(
+  backend: AgentBackendInfo,
+  homeDir: string = os.homedir()
+): { cmd: string; args: string[]; env: NodeJS.ProcessEnv; displayCommand: string } | null {
+  if (!backend.executablePath || backend.status === 'not-installed') return null
+  const exe = backend.executablePath
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(backend.customEnv ?? {}) }
+
+  let innerCmd = ''
+  if (backend.id === 'agy-cli') {
+    innerCmd = `"${exe}" login`
+  } else if (backend.id === 'codex-cli') {
+    innerCmd = `"${exe}" login`
+  } else if (backend.id === 'claude-cli') {
+    innerCmd = `"${exe}" /login`
+  } else if (backend.id === 'qoder-cn-cli' || backend.id === 'qoder-cli') {
+    innerCmd = `"${exe}"`
+  } else if (backend.id === 'dsh-cli') {
+    innerCmd = `"${exe}" web`
+  } else if (backend.id === 'gemini-cli') {
+    innerCmd = `"${exe}"`
+  } else if (backend.id === 'workbuddy-cn-cli' || backend.id === 'workbuddy-intl-cli') {
+    if (backend.id === 'workbuddy-cn-cli') {
+      env.CODEBUDDY_INTERNET_ENVIRONMENT = 'internal'
+      const wbHome = path.join(homeDir, '.workbuddy')
+      if (!env.CODEBUDDY_CONFIG_DIR && fs.existsSync(wbHome)) env.CODEBUDDY_CONFIG_DIR = wbHome
+    } else {
+      delete env.CODEBUDDY_INTERNET_ENVIRONMENT
+      const wbIntl = path.join(homeDir, '.workbuddy-ai')
+      if (!env.CODEBUDDY_CONFIG_DIR && fs.existsSync(wbIntl)) env.CODEBUDDY_CONFIG_DIR = wbIntl
+    }
+    if (/\.(mjs|js|cjs)$/i.test(exe)) {
+      const nodeExec = resolveNodeForScript(exe, null)
+      Object.assign(env, nodeExec.extraEnv ?? {})
+      innerCmd = `"${nodeExec.cmd}" "${exe}"`
+    } else {
+      innerCmd = `"${exe}"`
+    }
+  } else {
+    innerCmd = `"${exe}"`
+  }
+
+  return {
+    cmd: 'cmd.exe',
+    args: ['/c', 'start', `"InkNexus 登录 - ${backend.name}"`, 'cmd.exe', '/k', innerCmd],
+    env,
+    displayCommand: innerCmd
+  }
+}
 
 export class AgentDiscoveryService {
   constructor(private readonly appDataRoot: string = path.join(process.env.APPDATA || os.tmpdir(), 'InkNexusStudio')) {}
@@ -218,7 +482,7 @@ export class AgentDiscoveryService {
     return getBridgePaths(this.appDataRoot)
   }
 
-  async discoverLocalAgents(): Promise<AgentBackendInfo[]> {
+  async discoverLocalAgents(options?: { hasDeepSeekApiKey?: boolean }): Promise<AgentBackendInfo[]> {
     const homeDir = os.homedir()
     const localApp = process.env.LOCALAPPDATA || ''
     const appData = process.env.APPDATA || ''
@@ -325,35 +589,28 @@ export class AgentDiscoveryService {
     const resolvedWbCn = overrideMap.get('workbuddy-cn-cli')?.executablePath || workbuddyCnPath
     const resolvedWbIntl = overrideMap.get('workbuddy-intl-cli')?.executablePath || workbuddyIntlPath
 
-    let agyModels = [
-      'gemini-4-neon-high',
-      'gemini-4-neon-xhigh',
-      'gemini-4-carbon-high',
-      'gemini-3.8-flash-high',
-      'claude-opus-5-5-high',
-      'claude-sonnet-5-5-high'
-    ]
+    let agyModels: string[] = []
+    const agyModelLabels: Record<string, string> = {}
     let qoderCnModels = [
       'Auto',
       'Fast',
-      'Qwen4-Max',
-      'DeepSeek-V4-Pro',
-      'GLM-5.4',
-      'Kimi-K3.1-Pro',
-      'MiniMax-M3.1-Flash'
+      'Qwen-Max',
+      'DeepSeek-R1',
+      'GLM-4.5',
+      'Kimi-K2'
     ]
     let workbuddyCnModels = [
       'auto',
-      'glm-5.3',
-      'kimi-k3.1-pro',
-      'deepseek-v4-pro',
-      'minimax-m3.1-flash',
-      'glm-5.1'
+      'deepseek-v3',
+      'glm-4.5',
+      'kimi-k2'
     ]
     let workbuddyIntlModels = ['primary-model', 'deep-model', 'balanced-model', 'fast-model']
 
     const [agyRes, qoderCnRes, wbCnRes, wbIntlRes] = await Promise.all([
-      resolvedAgy ? execCmdOrBin(resolvedAgy, ['models'], 12000, overrideMap.get('agy-cli')?.env) : Promise.resolve(null),
+      resolvedAgy
+        ? execCmdOrBin(resolvedAgy, ['models'], 20000, overrideMap.get('agy-cli')?.env, true)
+        : Promise.resolve(null),
       resolvedQoderCn
         ? execCmdOrBin(resolvedQoderCn, ['--list-models'], 12000, overrideMap.get('qoder-cn-cli')?.env)
         : Promise.resolve(null),
@@ -371,11 +628,23 @@ export class AgentDiscoveryService {
         : Promise.resolve(null)
     ])
 
-    if (agyRes && agyRes.code === 0 && agyRes.stdout.trim()) {
-      const parsed = agyRes.stdout
-        .split(/\r?\n/)
-        .map((l) => l.split('\t')[0]?.trim())
-        .filter((id) => Boolean(id) && !id.startsWith('Fetching'))
+    if (agyRes && agyRes.stdout.trim()) {
+      const parsed: string[] = []
+      for (const rawLine of agyRes.stdout.split(/\r?\n/)) {
+        const cleanLine = stripAnsiCodes(rawLine)
+        const cols = cleanLine.split('\t')
+        const id = cols[0]?.trim()
+        if (!id || id.startsWith('Fetching') || /\s/.test(id)) continue
+        parsed.push(id)
+        const displayLabel = cols[1]?.trim()
+        if (displayLabel) {
+          const cleanLabel = displayLabel.replace(/\s*\((?:Off|Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim()
+          const base = parseModelEffortVariant(id).baseId
+          if (cleanLabel && !agyModelLabels[base]) {
+            agyModelLabels[base] = cleanLabel
+          }
+        }
+      }
       if (parsed.length > 0) agyModels = parsed
     }
 
@@ -404,106 +673,183 @@ export class AgentDiscoveryService {
       if (parsed.length > 0) workbuddyIntlModels = parsed
     }
 
-    const baseList: AgentBackendInfo[] = [
-      {
-        id: 'agy-cli',
-        kind: 'acp',
-        name: 'AGY (Antigravity)',
-        description: 'Google Antigravity 本地 Agent，支持 ACP 与 stream-json、动态模型及思考深度',
-        status: agyExe ? 'available' : 'not-installed',
-        executablePath: agyExe ?? undefined,
-        models: agyModels,
-        supportedReasoning: ['low', 'medium', 'high', 'max'],
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'codex-cli',
-        kind: 'cli',
-        name: 'Codex CLI',
-        description: 'OpenAI Codex 本地非交互式 Agent',
-        status: codexCmd ? 'available' : 'not-installed',
-        executablePath: codexCmd ?? undefined,
-        models: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-5-codex'],
-        supportedReasoning: ['low', 'medium', 'high', 'max'],
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'dsh-cli',
-        kind: 'cli',
-        name: 'DSH (DeepSeek Harness)',
-        description: 'DeepSeek 本地插件化 Agent 运行时',
-        status: dshCmd ? 'available' : 'not-installed',
-        executablePath: dshCmd ?? undefined,
-        models: ['deepseek-v4-pro', 'deepseek-reasoner', 'deepseek-flash'],
-        supportedReasoning: ALL_FIVE_LEVELS,
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'claude-cli',
-        kind: 'cli',
-        name: 'Claude Code CLI',
-        description: 'Anthropic Claude Code 本地命令行 Agent',
-        status: claudeCmd ? 'available' : 'not-installed',
-        executablePath: claudeCmd ?? undefined,
-        models: ['claude-opus-5-5', 'claude-sonnet-5-5'],
-        supportedReasoning: ['off', 'low', 'medium', 'high'],
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'gemini-cli',
-        kind: 'acp',
-        name: 'Gemini CLI',
-        description: 'Google Gemini CLI（原生 --acp 模式）',
-        status: geminiCmd ? 'available' : 'not-installed',
-        executablePath: geminiCmd ?? undefined,
-        models: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen'],
-        supportedReasoning: ALL_FIVE_LEVELS,
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'qoder-cn-cli',
-        kind: 'cli',
-        name: 'Qoder CN CLI',
-        description: 'Qoder 国内版 CLI（qoderclicn）',
-        status: qoderCnCmd ? 'available' : 'not-installed',
-        executablePath: qoderCnCmd ?? undefined,
-        models: qoderCnModels,
-        supportedReasoning: ['off', 'low', 'medium', 'high'],
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'qoder-cli',
-        kind: 'acp',
-        name: 'Qoder CLI (国际版)',
-        description: 'Qoder 国际版智能体',
-        status: qoderCmd ? 'available' : 'not-installed',
-        executablePath: qoderCmd ?? undefined,
-        models: ['qoder-auto', 'qwen4-max'],
-        supportedReasoning: ['off', 'low', 'medium', 'high'],
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'workbuddy-cn-cli',
-        kind: 'cli',
-        name: 'WorkBuddy 国内版',
-        description: '腾讯 WorkBuddy / CodeBuddy 国内版 CLI',
-        status: workbuddyCnPath ? 'available' : 'not-installed',
-        executablePath: workbuddyCnPath ?? undefined,
-        models: workbuddyCnModels,
-        supportedReasoning: ALL_FIVE_LEVELS,
-        supportsStreamingThinking: true
-      },
-      {
-        id: 'workbuddy-intl-cli',
-        kind: 'cli',
-        name: 'WorkBuddy 国际版',
-        description: 'WorkBuddy AI 国际版 CLI',
-        status: workbuddyIntlPath ? 'available' : 'not-installed',
-        executablePath: workbuddyIntlPath ?? undefined,
-        models: workbuddyIntlModels,
-        supportedReasoning: ALL_FIVE_LEVELS,
-        supportsStreamingThinking: true
+    let codexConfigModel: string | undefined
+    try {
+      const codexCfgPath = path.join(homeDir, '.codex', 'config.toml')
+      if (fs.existsSync(codexCfgPath)) {
+        const toml = fs.readFileSync(codexCfgPath, 'utf8')
+        const m = toml.match(/^\s*model\s*=\s*["']([^"']+)["']/m)
+        if (m?.[1]) codexConfigModel = m[1].trim()
       }
+    } catch {
+      // ignore codex config parse failures
+    }
+
+    let codexParsed: ParsedCodexModelsCache = parseCodexModelsCache('', codexConfigModel)
+    try {
+      const codexCachePath = path.join(homeDir, '.codex', 'models_cache.json')
+      if (fs.existsSync(codexCachePath)) {
+        const rawCache = fs.readFileSync(codexCachePath, 'utf8')
+        codexParsed = parseCodexModelsCache(rawCache, codexConfigModel)
+      }
+    } catch {
+      // ignore codex models_cache parse failures
+    }
+    const codexModels = codexParsed.models
+
+    const enrichBackend = (item: AgentBackendInfo, modelsFetched: boolean): AgentBackendInfo => {
+      const auth = detectLocalAuthState({
+        id: item.id,
+        installed: item.status === 'available',
+        modelsFetched,
+        homeDir,
+        hasInkNexusDeepSeekKey: options?.hasDeepSeekApiKey
+      })
+      return {
+        ...item,
+        authState: auth.authState,
+        authHint: auth.authHint,
+        loginCommand: getDefaultLoginCommandLabel(item.id)
+      }
+    }
+
+    const qoderCnFetched = Boolean(qoderCnRes && qoderCnRes.code === 0 && qoderCnRes.stdout.trim())
+
+    const baseList: AgentBackendInfo[] = [
+      enrichBackend(
+        {
+          id: 'agy-cli',
+          kind: 'cli',
+          name: 'AGY (Antigravity)',
+          description: 'Google Antigravity 本地 Agent，支持 stream-json、动态模型及思考深度',
+          status: agyExe ? 'available' : 'not-installed',
+          executablePath: agyExe ?? undefined,
+          models: agyModels,
+          modelLabels: Object.keys(agyModelLabels).length > 0 ? agyModelLabels : undefined,
+          errorMessage:
+            agyExe && agyModels.length === 0
+              ? '暂未拉取到 AGY 可用模型列表，请检查登录或网络后点击刷新检测'
+              : undefined,
+          supportedReasoning: ['low', 'medium', 'high', 'xhigh'],
+          supportsStreamingThinking: true
+        },
+        agyModels.length > 0
+      ),
+      enrichBackend(
+        {
+          id: 'codex-cli',
+          kind: 'cli',
+          name: 'Codex CLI',
+          description: 'OpenAI Codex 本地非交互式 Agent',
+          status: codexCmd ? 'available' : 'not-installed',
+          executablePath: codexCmd ?? undefined,
+          models: codexModels,
+          modelLabels: Object.keys(codexParsed.modelLabels).length > 0 ? codexParsed.modelLabels : undefined,
+          modelReasoningMap:
+            Object.keys(codexParsed.modelReasoningMap).length > 0 ? codexParsed.modelReasoningMap : undefined,
+          supportedReasoning: ['low', 'medium', 'high', 'xhigh', 'max'],
+          supportsStreamingThinking: true
+        },
+        codexParsed.fromCache
+      ),
+      enrichBackend(
+        {
+          id: 'dsh-cli',
+          kind: 'cli',
+          name: 'DSH (DeepSeek Harness)',
+          description: 'DeepSeek 本地插件化 Agent 运行时',
+          status: dshCmd ? 'available' : 'not-installed',
+          executablePath: dshCmd ?? undefined,
+          models: ['deepseek-flash', 'deepseek-v4-pro', 'DeepSeek-V4.1-Flash', 'deepseek-reasoner', 'deepseek-chat'],
+          supportedReasoning: ALL_SIX_LEVELS,
+          supportsStreamingThinking: true
+        },
+        false
+      ),
+      enrichBackend(
+        {
+          id: 'claude-cli',
+          kind: 'cli',
+          name: 'Claude Code CLI',
+          description: 'Anthropic Claude Code 本地命令行 Agent',
+          status: claudeCmd ? 'available' : 'not-installed',
+          executablePath: claudeCmd ?? undefined,
+          models: ['default', 'sonnet', 'opus', 'haiku'],
+          supportedReasoning: ['off', 'low', 'medium', 'high'],
+          supportsStreamingThinking: true
+        },
+        false
+      ),
+      enrichBackend(
+        {
+          id: 'gemini-cli',
+          kind: 'cli',
+          name: 'Gemini CLI',
+          description: 'Google Gemini CLI（stream-json 非交互模式）',
+          status: geminiCmd ? 'available' : 'not-installed',
+          executablePath: geminiCmd ?? undefined,
+          models: ['default', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.8-flash', 'gemini-2.5-pro'],
+          supportedReasoning: ['off', 'low', 'medium', 'high', 'xhigh'],
+          supportsStreamingThinking: true
+        },
+        false
+      ),
+      enrichBackend(
+        {
+          id: 'qoder-cn-cli',
+          kind: 'cli',
+          name: 'Qoder CN CLI',
+          description: 'Qoder 国内版 CLI（qoderclicn）',
+          status: qoderCnCmd ? 'available' : 'not-installed',
+          executablePath: qoderCnCmd ?? undefined,
+          models: qoderCnModels,
+          supportedReasoning: ['off', 'low', 'medium', 'high'],
+          supportsStreamingThinking: true
+        },
+        qoderCnFetched
+      ),
+      enrichBackend(
+        {
+          id: 'qoder-cli',
+          kind: 'cli',
+          name: 'Qoder CLI (国际版)',
+          description: 'Qoder 国际版智能体',
+          status: qoderCmd ? 'available' : 'not-installed',
+          executablePath: qoderCmd ?? undefined,
+          models: ['default', 'Auto', 'Qwen-Max'],
+          supportedReasoning: ['off', 'low', 'medium', 'high'],
+          supportsStreamingThinking: true
+        },
+        false
+      ),
+      enrichBackend(
+        {
+          id: 'workbuddy-cn-cli',
+          kind: 'cli',
+          name: 'WorkBuddy 国内版',
+          description: '腾讯 WorkBuddy / CodeBuddy 国内版 CLI',
+          status: workbuddyCnPath ? 'available' : 'not-installed',
+          executablePath: workbuddyCnPath ?? undefined,
+          models: workbuddyCnModels,
+          supportedReasoning: ALL_SIX_LEVELS,
+          supportsStreamingThinking: true
+        },
+        false
+      ),
+      enrichBackend(
+        {
+          id: 'workbuddy-intl-cli',
+          kind: 'cli',
+          name: 'WorkBuddy 国际版',
+          description: 'WorkBuddy AI 国际版 CLI',
+          status: workbuddyIntlPath ? 'available' : 'not-installed',
+          executablePath: workbuddyIntlPath ?? undefined,
+          models: workbuddyIntlModels,
+          supportedReasoning: ALL_SIX_LEVELS,
+          supportsStreamingThinking: true
+        },
+        false
+      )
     ]
 
     // Apply custom-agents.json overrides
@@ -579,5 +925,30 @@ export class AgentDiscoveryService {
       return { ok: true, message: '可执行文件响应正常' }
     }
     return { ok: false, message: res.stderr || '命令无响应' }
+  }
+
+  launchCliLoginTerminal(backend: AgentBackendInfo): { ok: boolean; message: string } {
+    const spec = buildCliLoginLaunchSpec(backend)
+    if (!spec) {
+      return { ok: false, message: `${backend.name} 尚未安装，无法打开登录终端` }
+    }
+    try {
+      const child = spawn(spec.cmd, spec.args, {
+        env: spec.env,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false
+      })
+      child.unref()
+      return {
+        ok: true,
+        message: `已为您打开 ${backend.name} 登录终端，完成登录后请关闭终端并在墨枢点击「重新探测」或「连通测试」。`
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        message: `无法拉起终端：${err instanceof Error ? err.message : String(err)}`
+      }
+    }
   }
 }
