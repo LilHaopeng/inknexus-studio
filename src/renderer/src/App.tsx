@@ -210,12 +210,16 @@ export const App: React.FC = () => {
           currentPending?.version !== appUpd.latestVersion
         ) {
           setAppUpdateDownloadState('downloading', { percent: 5, label: '后台正在自动下载新版本...' })
-          const downloaded = await window.inknexus.updater.downloadUpdate({
-            version: appUpd.latestVersion,
-            downloadUrl: appUpd.downloadUrl,
-            assetName: appUpd.assetName
-          })
-          setPendingAppUpdate(downloaded)
+          try {
+            const downloaded = await window.inknexus.updater.downloadUpdate({
+              version: appUpd.latestVersion,
+              downloadUrl: appUpd.downloadUrl,
+              assetName: appUpd.assetName
+            })
+            setPendingAppUpdate(downloaded)
+          } catch {
+            setAppUpdateDownloadState('idle', null)
+          }
         }
       } catch {
         // Silent background check never alerts on network offline
@@ -228,6 +232,10 @@ export const App: React.FC = () => {
     }, 2200)
 
     const unsubUpdateProgress = window.inknexus.updater.onProgress((ev) => {
+      if (ev.percent < 0) {
+        setAppUpdateDownloadState('error', null)
+        return
+      }
       setAppUpdateDownloadState(ev.percent >= 100 ? 'ready' : 'downloading', ev)
     })
     const unsubSwarm = window.inknexus.swarm.onUpdate((jobs) => setSwarmJobs(jobs))

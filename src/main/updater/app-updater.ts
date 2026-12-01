@@ -2,8 +2,152 @@ import { app } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import { createRequire } from 'module'
 import { spawn } from 'child_process'
 import type { AppUpdateInfo, PendingAppUpdate } from '@shared/types'
+
+const require = createRequire(import.meta.url)
+
+function resolveDefaultFetch(): typeof fetch {
+  try {
+    const electronMod = require('electron') as { net?: { fetch?: typeof fetch } } | undefined
+    if (electronMod?.net && typeof electronMod.net.fetch === 'function') {
+      return electronMod.net.fetch.bind(electronMod.net)
+    }
+  } catch {
+    // Fallback to global fetch outside Electron runtime (e.g. Vitest)
+  }
+  return globalThis.fetch.bind(globalThis)
+}
+
+function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err)
+  const cause = (err as Error & { cause?: unknown }).cause
+  let detail = ''
+  if (cause && typeof cause === 'object') {
+    const rec = cause as { code?: unknown; message?: unknown }
+    const parts = [
+      typeof rec.code === 'string' ? rec.code : '',
+      typeof rec.message === 'string' ? rec.message : ''
+    ].filter(Boolean)
+    detail = parts.join(' - ')
+  } else if (typeof cause === 'string') {
+    detail = cause
+  }
+  if (err.name === 'AbortError' || /abort|timeout|超时/i.test(err.message)) {
+    return detail ? `下载或连接超时（${detail}）` : '下载或连接超时，请检查网络或系统代理'
+  }
+  if (/fetch failed/i.test(err.message)) {
+    return detail
+      ? `网络请求失败（${detail}）`
+      : '网络请求失败（无法连接 GitHub 下载节点，请检查系统代理或改用浏览器手动下载）'
+  }
+  return detail ? `${err.message}（${detail}）` : err.message
+}
+
+async function writeBodyStreamToFile(
+  body: ReadableStream<Uint8Array>,
+  partPath: string,
+  totalBytes: number,
+  resetStallTimer: () => void,
+  emitProgress: (percent: number, label: string) => void
+): Promise<void> {
+  const reader = body.getReader()
+  const ws = fs.createWriteStream(partPath)
+  let streamError: unknown = null
+  const onWsError = (err: Error) => {
+    streamError = err
+  }
+  ws.on('error', onWsError)
+
+  let received = 0
+  let lastPercent = -1
+  let lastEmitAt = 0
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (streamError) throw streamError
+      resetStallTimer()
+      const buf = Buffer.from(value)
+      if (!ws.write(buf)) {
+        await new Promise<void>((resolve, reject) => {
+          const cleanup = () => {
+            ws.off('drain', onDrain)
+            ws.off('error', onErr)
+            ws.off('close', onClose)
+          }
+          const onDrain = () => {
+            cleanup()
+            resolve()
+          }
+          const onErr = (err: Error) => {
+            cleanup()
+            reject(err)
+          }
+          const onClose = () => {
+            cleanup()
+            resolve()
+          }
+          ws.once('drain', onDrain)
+          ws.once('error', onErr)
+          ws.once('close', onClose)
+        })
+      }
+      received += buf.length
+      const now = Date.now()
+      const pct =
+        totalBytes > 0
+          ? Math.min(95, Math.round((received / totalBytes) * 90) + 5)
+          : Math.min(92, 8 + Math.floor(received / (2 * 1024 * 1024)) * 5)
+      if (pct !== lastPercent || now - lastEmitAt >= 150) {
+        lastPercent = pct
+        lastEmitAt = now
+        const label =
+          totalBytes > 0
+            ? `正在下载新版本 (${(received / 1024 / 1024).toFixed(1)} MB / ${(totalBytes / 1024 / 1024).toFixed(1)} MB)`
+            : `正在下载新版本 (${(received / 1024 / 1024).toFixed(1)} MB)`
+        emitProgress(pct, label)
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      if (streamError) {
+        reject(streamError)
+        return
+      }
+      ws.off('error', onWsError)
+      const onFinishErr = (err: Error) => reject(err)
+      ws.once('error', onFinishErr)
+      ws.end(() => {
+        ws.off('error', onFinishErr)
+        resolve()
+      })
+    })
+  } catch (err) {
+    try {
+      await reader.cancel(err).catch(() => {})
+    } catch {
+      // ignore reader cancel failure
+    }
+    await new Promise<void>((resolve) => {
+      if (ws.closed) {
+        resolve()
+        return
+      }
+      ws.once('close', () => resolve())
+      ws.destroy()
+    })
+    throw err
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // ignore lock release failure
+    }
+  }
+}
 
 export const APP_GITHUB_OWNER = 'LilHaopeng'
 export const APP_GITHUB_REPO = 'inknexus-studio'
@@ -21,11 +165,25 @@ export function isNewerSemver(latest: string, current: string): boolean {
 
 export class AppUpdaterService {
   private readonly appDataRoot: string
+  private readonly retryDelayMs: number
+  private readonly requestTimeoutMs: number
+  private readonly inFlightDownloads = new Map<string, Promise<PendingAppUpdate>>()
+  private readonly inFlightListeners = new Map<string, Set<(percent: number, label: string) => void>>()
 
-  constructor(appDataRoot?: string) {
+  constructor(
+    appDataRoot?: string,
+    private readonly fetchImpl?: typeof fetch,
+    options?: { retryDelayMs?: number; requestTimeoutMs?: number }
+  ) {
     this.appDataRoot =
       appDataRoot ??
       path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'InkNexusStudio')
+    this.retryDelayMs = options?.retryDelayMs ?? 1200
+    this.requestTimeoutMs = options?.requestTimeoutMs ?? 30_000
+  }
+
+  private getFetch(): typeof fetch {
+    return this.fetchImpl ?? resolveDefaultFetch()
   }
 
   getCurrentVersion(): string {
@@ -86,12 +244,26 @@ export class AppUpdaterService {
   async checkForUpdates(): Promise<AppUpdateInfo> {
     const currentVersion = this.getCurrentVersion()
     const releaseUrl = `https://github.com/${APP_GITHUB_OWNER}/${APP_GITHUB_REPO}/releases`
-    const res = await fetch(`https://api.github.com/repos/${APP_GITHUB_OWNER}/${APP_GITHUB_REPO}/releases/latest`, {
-      headers: {
-        'User-Agent': 'InkNexus-Studio-Updater',
-        Accept: 'application/vnd.github+json'
-      }
-    })
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('检查更新超时')), 20_000)
+    let res: Response
+    try {
+      res = await this.getFetch()(
+        `https://api.github.com/repos/${APP_GITHUB_OWNER}/${APP_GITHUB_REPO}/releases/latest`,
+        {
+          headers: {
+            'User-Agent': 'InkNexus-Studio-Updater',
+            Accept: 'application/vnd.github+json'
+          },
+          redirect: 'follow',
+          signal: controller.signal
+        }
+      )
+    } catch (err) {
+      throw new Error(`检查 GitHub 更新失败：${formatFetchError(err)}`)
+    } finally {
+      clearTimeout(timer)
+    }
 
     if (res.status === 404) {
       return {
@@ -138,64 +310,129 @@ export class AppUpdaterService {
     params: { version: string; downloadUrl: string; assetName: string },
     onProgress: (percent: number, label: string) => void
   ): Promise<PendingAppUpdate> {
+    const normalizedVersion = params.version.replace(/^v/i, '')
     const existing = this.getPendingUpdate()
-    if (existing && existing.version === params.version.replace(/^v/i, '')) {
+    if (existing && existing.version === normalizedVersion) {
       onProgress(100, `v${existing.version} 安装包已就绪`)
       return existing
     }
 
+    let listeners = this.inFlightListeners.get(normalizedVersion)
+    if (!listeners) {
+      listeners = new Set()
+      this.inFlightListeners.set(normalizedVersion, listeners)
+    }
+    listeners.add(onProgress)
+
+    const existingPromise = this.inFlightDownloads.get(normalizedVersion)
+    if (existingPromise) {
+      return existingPromise
+    }
+
+    const notifyAll = (percent: number, label: string) => {
+      for (const listener of listeners ?? []) {
+        try {
+          listener(percent, label)
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
+
+    const downloadPromise = this.executeDownloadWithRetries(
+      { ...params, normalizedVersion },
+      notifyAll
+    ).finally(() => {
+      this.inFlightDownloads.delete(normalizedVersion)
+      this.inFlightListeners.delete(normalizedVersion)
+    })
+
+    this.inFlightDownloads.set(normalizedVersion, downloadPromise)
+    return downloadPromise
+  }
+
+  private async executeDownloadWithRetries(
+    params: { version: string; normalizedVersion: string; downloadUrl: string; assetName: string },
+    notifyProgress: (percent: number, label: string) => void
+  ): Promise<PendingAppUpdate> {
     const updateDir = this.getUpdatesDir()
     fs.mkdirSync(updateDir, { recursive: true })
     const safeName = path.basename(params.assetName || 'InkNexus-Setup.exe')
     const destExe = path.join(updateDir, safeName)
     const partExe = `${destExe}.part`
 
-    onProgress(5, '正在连接 GitHub Release 下载安装包...')
-    const res = await fetch(params.downloadUrl, { headers: { 'User-Agent': 'InkNexus-Studio-Updater' } })
-    if (!res.ok || !res.body) {
-      throw new Error(`下载安装包失败（HTTP ${res.status}）`)
-    }
+    const maxAttempts = 2
+    let lastError: unknown = null
 
-    const total = Number(res.headers.get('content-length') || 0)
-    const reader = res.body.getReader()
-    const chunks: Buffer[] = []
-    let received = 0
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const buf = Buffer.from(value)
-      chunks.push(buf)
-      received += buf.length
-      if (total > 0) {
-        const pct = Math.min(95, Math.round((received / total) * 90) + 5)
-        onProgress(
-          pct,
-          `正在下载新版本 (${(received / 1024 / 1024).toFixed(1)} MB / ${(total / 1024 / 1024).toFixed(1)} MB)`
-        )
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) {
+        notifyProgress(5, `网络波动，正在第 ${attempt} 次重试下载安装包...`)
+        await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs))
+      } else {
+        notifyProgress(5, '正在连接 GitHub Release 下载安装包...')
       }
-    }
 
-    fs.writeFileSync(partExe, Buffer.concat(chunks))
-    if (fs.existsSync(destExe)) {
+      const controller = new AbortController()
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+      const resetStallTimer = () => {
+        if (timeoutHandle) clearTimeout(timeoutHandle)
+        timeoutHandle = setTimeout(() => {
+          controller.abort(new Error('下载连接超时'))
+        }, this.requestTimeoutMs)
+      }
+      resetStallTimer()
+
       try {
-        fs.unlinkSync(destExe)
-      } catch {
-        // ignore overwrite lock
+        const res = await this.getFetch()(params.downloadUrl, {
+          headers: {
+            'User-Agent': 'InkNexus-Studio-Updater',
+            Accept: 'application/octet-stream'
+          },
+          redirect: 'follow',
+          signal: controller.signal
+        })
+        if (!res.ok || !res.body) {
+          throw new Error(`下载安装包失败（HTTP ${res.status}）`)
+        }
+
+        const total = Number(res.headers.get('content-length') || 0)
+        resetStallTimer()
+        await writeBodyStreamToFile(res.body, partExe, total, resetStallTimer, notifyProgress)
+
+        if (fs.existsSync(destExe)) {
+          try {
+            fs.unlinkSync(destExe)
+          } catch {
+            // ignore overwrite lock
+          }
+        }
+        fs.renameSync(partExe, destExe)
+
+        const pending: PendingAppUpdate = {
+          version: params.normalizedVersion,
+          installerPath: destExe,
+          assetName: safeName,
+          downloadedAt: Date.now()
+        }
+        fs.mkdirSync(this.appDataRoot, { recursive: true })
+        fs.writeFileSync(this.getPendingMetaPath(), JSON.stringify(pending, null, 2), 'utf8')
+        notifyProgress(100, `v${pending.version} 已下载完成，可点击重启安装或下次打开自动安装`)
+        return pending
+      } catch (err) {
+        lastError = err
+        try {
+          if (fs.existsSync(partExe)) fs.unlinkSync(partExe)
+        } catch {
+          // ignore cleanup failure
+        }
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle)
       }
     }
-    fs.renameSync(partExe, destExe)
 
-    const pending: PendingAppUpdate = {
-      version: params.version.replace(/^v/i, ''),
-      installerPath: destExe,
-      assetName: safeName,
-      downloadedAt: Date.now()
-    }
-    fs.mkdirSync(this.appDataRoot, { recursive: true })
-    fs.writeFileSync(this.getPendingMetaPath(), JSON.stringify(pending, null, 2), 'utf8')
-    onProgress(100, `v${pending.version} 已下载完成，可点击重启安装或下次打开自动安装`)
-    return pending
+    throw new Error(
+      `${formatFetchError(lastError)}（已重试 ${maxAttempts - 1} 次，可检查系统代理后重试或改用浏览器手动下载）`
+    )
   }
 
   private spawnSilentInstallerScript(pending: PendingAppUpdate, relaunchExe: string): void {

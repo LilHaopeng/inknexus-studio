@@ -275,7 +275,6 @@ export const SettingsPage: React.FC<{
 
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const [updateProgress, setUpdateProgress] = useState<{ percent: number; label: string } | null>(null)
   const [licenseText, setLicenseText] = useState('')
   const [skillBusyId, setSkillBusyId] = useState<SkillId | null>(null)
   const [importingLocalSkill, setImportingLocalSkill] = useState(false)
@@ -327,11 +326,6 @@ export const SettingsPage: React.FC<{
         .catch(() => {})
     }
   }, [tab, licenseText, skillRegistry.length, setSkillRegistry, bridgePaths])
-
-  useEffect(() => {
-    const unsub = window.inknexus.updater.onProgress((ev) => setUpdateProgress(ev))
-    return unsub
-  }, [])
 
   const handleSaveConfig = async (patch: Partial<NonNullable<typeof config>>) => {
     const updated = await window.inknexus.config.save(patch)
@@ -725,9 +719,14 @@ export const SettingsPage: React.FC<{
 
   const handleCheckAppUpdate = async () => {
     setCheckingUpdate(true)
-    const info = await window.inknexus.updater.check()
-    setUpdateInfo(info)
-    setCheckingUpdate(false)
+    try {
+      const info = await window.inknexus.updater.check()
+      setUpdateInfo(info)
+    } catch (err) {
+      toast.error(`检查更新失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setCheckingUpdate(false)
+    }
   }
 
   const navTabs: { id: SettingsTab; label: string; icon: React.FC<{ className?: string }> }[] = [
@@ -2003,7 +2002,6 @@ export const SettingsPage: React.FC<{
                     Boolean(pendingAppUpdate) &&
                     (!shownUpdate.hasUpdate || pendingAppUpdate?.version === shownUpdate.latestVersion)
                   const isDownloading = appUpdateDownloadStatus === 'downloading'
-                  const effectiveProg = appUpdateProgress ?? updateProgress
                   return (
                     <div className="rounded-xl border border-border bg-surface p-4 text-xs space-y-3">
                       <div className="flex items-center justify-between gap-2 font-semibold text-text-primary">
@@ -2046,41 +2044,69 @@ export const SettingsPage: React.FC<{
                           </span>
                         </div>
                       ) : shownUpdate.hasUpdate && shownUpdate.downloadUrl && shownUpdate.assetName ? (
-                        <button
-                          type="button"
-                          disabled={isDownloading}
-                          onClick={async () => {
-                            setAppUpdateDownloadState('downloading', { percent: 5, label: '正在连接下载安装包...' })
-                            try {
-                              const downloaded = await window.inknexus.updater.downloadUpdate({
-                                version: shownUpdate.latestVersion,
-                                downloadUrl: shownUpdate.downloadUrl!,
-                                assetName: shownUpdate.assetName!
-                              })
-                              setPendingAppUpdate(downloaded)
-                              toast.success(`v${downloaded.version} 已下载完成，可点击重启安装，或下次打开时自动安装`)
-                            } catch (err) {
-                              setAppUpdateDownloadState('error', null)
-                              toast.error(`下载失败：${err instanceof Error ? err.message : String(err)}`)
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>{isDownloading ? '正在后台下载...' : `下载新版 ${shownUpdate.assetName}`}</span>
-                        </button>
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isDownloading}
+                              onClick={async () => {
+                                setAppUpdateDownloadState('downloading', {
+                                  percent: 5,
+                                  label: '正在连接下载安装包...'
+                                })
+                                try {
+                                  const downloaded = await window.inknexus.updater.downloadUpdate({
+                                    version: shownUpdate.latestVersion,
+                                    downloadUrl: shownUpdate.downloadUrl!,
+                                    assetName: shownUpdate.assetName!
+                                  })
+                                  setPendingAppUpdate(downloaded)
+                                  toast.success(
+                                    `v${downloaded.version} 已下载完成，可点击重启安装，或下次打开时自动安装`
+                                  )
+                                } catch (err) {
+                                  setAppUpdateDownloadState('error', null)
+                                  toast.error(`下载失败：${err instanceof Error ? err.message : String(err)}`)
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>
+                                {isDownloading ? '正在后台下载...' : `下载新版 ${shownUpdate.assetName}`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.inknexus.app.openExternal(
+                                  shownUpdate.downloadUrl || shownUpdate.releaseUrl
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface-raised px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:border-accent/50 hover:text-accent"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              <span>浏览器手动下载</span>
+                            </button>
+                          </div>
+                          {appUpdateDownloadStatus === 'error' && (
+                            <div className="text-xs text-danger">
+                              上次自动下载失败，可点击重试或改用「浏览器手动下载」。
+                            </div>
+                          )}
+                        </div>
                       ) : null}
 
-                      {effectiveProg && (isDownloading || updateProgress) && (
+                      {isDownloading && appUpdateProgress && (
                         <div className="space-y-1 text-xs">
                           <div className="flex justify-between text-text-secondary">
-                            <span>{effectiveProg.label}</span>
-                            <span>{effectiveProg.percent}%</span>
+                            <span>{appUpdateProgress.label}</span>
+                            <span>{appUpdateProgress.percent}%</span>
                           </div>
                           <div className="h-2 overflow-hidden rounded-full bg-surface-raised">
                             <div
                               className="h-full bg-accent transition-all"
-                              style={{ width: `${effectiveProg.percent}%` }}
+                              style={{ width: `${appUpdateProgress.percent}%` }}
                             />
                           </div>
                         </div>
@@ -2089,20 +2115,23 @@ export const SettingsPage: React.FC<{
                   )
                 })()}
 
-                {updateProgress && !updateInfo && !startupAppUpdate && (
-                  <div className="space-y-1 text-xs">
-                    <div className="flex justify-between text-text-secondary">
-                      <span>{updateProgress.label}</span>
-                      <span>{updateProgress.percent}%</span>
+                {appUpdateDownloadStatus === 'downloading' &&
+                  appUpdateProgress &&
+                  !updateInfo &&
+                  !startupAppUpdate && (
+                    <div className="space-y-1 text-xs">
+                      <div className="flex justify-between text-text-secondary">
+                        <span>{appUpdateProgress.label}</span>
+                        <span>{appUpdateProgress.percent}%</span>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded-full bg-surface">
+                        <div
+                          className="h-full bg-accent transition-all"
+                          style={{ width: `${appUpdateProgress.percent}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-surface">
-                      <div
-                        className="h-full bg-accent transition-all"
-                        style={{ width: `${updateProgress.percent}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
+                  )}
               </div>
             </div>
           )}

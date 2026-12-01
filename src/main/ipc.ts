@@ -715,17 +715,34 @@ export class StudioRuntime {
     ipcMain.handle('updater:getPending', () => this.appUpdater.getPendingUpdate())
     ipcMain.handle(
       'updater:downloadUpdate',
-      (_, params: { version: string; downloadUrl: string; assetName: string }) =>
-        this.appUpdater.downloadUpdate(params, (percent, label) => {
-          this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
-        })
+      async (_, params: { version: string; downloadUrl: string; assetName: string }) => {
+        try {
+          return await this.appUpdater.downloadUpdate(params, (percent, label) => {
+            this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
+          })
+        } catch (err) {
+          this.getMainWindow()?.webContents.send('updater:progress', {
+            percent: -1,
+            label: err instanceof Error ? err.message : String(err)
+          })
+          throw err
+        }
+      }
     )
     ipcMain.handle('updater:installPendingAndRelaunch', () => this.appUpdater.installPendingAndRelaunch())
-    ipcMain.handle('updater:downloadAndInstall', (_, downloadUrl: string, assetName: string) =>
-      this.appUpdater.downloadAndInstall(downloadUrl, assetName, (percent, label) => {
-        this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
-      })
-    )
+    ipcMain.handle('updater:downloadAndInstall', async (_, downloadUrl: string, assetName: string) => {
+      try {
+        return await this.appUpdater.downloadAndInstall(downloadUrl, assetName, (percent, label) => {
+          this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
+        })
+      } catch (err) {
+        this.getMainWindow()?.webContents.send('updater:progress', {
+          percent: -1,
+          label: err instanceof Error ? err.message : String(err)
+        })
+        throw err
+      }
+    })
 
     // Agents & API Presets
     ipcMain.handle('agents:discover', () => this.refreshLocalAgents())

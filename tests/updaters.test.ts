@@ -116,4 +116,108 @@ describe('Semver update comparison, staged updates, Skill pinning & @LilHaopeng 
     expect(restartedLoader.loadSkill('story-world-architect')?.version).toBe('1.2.0')
     expect(restartedLoader.loadSkill('story-world-architect')?.skillSummary).toContain('NEW_RULE_V2')
   })
+
+  it('streams installer download cleanly to disk with monotonic progress and cleanup', async () => {
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-upd-dl-'))
+    tempDirs.push(tmpAppData)
+
+    const part1 = Buffer.from('MZ-part1-')
+    const part2 = Buffer.from('payload-part2')
+    const totalLen = part1.length + part2.length
+    const mockFetch = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(part1)
+          controller.enqueue(part2)
+          controller.close()
+        }
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-length': String(totalLen) }
+      })
+    }) as unknown as typeof fetch
+
+    const updater = new AppUpdaterService(tmpAppData, mockFetch, { retryDelayMs: 5 })
+    const events: Array<{ percent: number; label: string }> = []
+    const pending = await updater.downloadUpdate(
+      {
+        version: 'v2.1.6',
+        downloadUrl: 'https://example.com/setup.exe',
+        assetName: 'InkNexus-2.1.6-Setup.exe'
+      },
+      (percent, label) => events.push({ percent, label })
+    )
+
+    expect(pending.version).toBe('2.1.6')
+    expect(fs.readFileSync(pending.installerPath, 'utf8')).toBe('MZ-part1-payload-part2')
+    expect(fs.existsSync(`${pending.installerPath}.part`)).toBe(false)
+    expect(events[0]?.percent).toBe(5)
+    expect(events.at(-1)?.percent).toBe(100)
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].percent).toBeGreaterThanOrEqual(events[i - 1].percent)
+    }
+  })
+
+  it('retries after transient fetch failure, cleans up .part on terminal failure, and deduplicates concurrent downloads', async () => {
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-upd-retry-'))
+    tempDirs.push(tmpAppData)
+
+    let attempts = 0
+    const retryFetch = vi.fn(async () => {
+      attempts += 1
+      if (attempts === 1) {
+        const err = new TypeError('fetch failed') as TypeError & { cause?: unknown }
+        err.cause = { code: 'ECONNRESET', message: 'socket reset' }
+        throw err
+      }
+      await new Promise((r) => setTimeout(r, 25))
+      const payload = Buffer.from('installer-ok')
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(payload)
+            c.close()
+          }
+        }),
+        { status: 200, headers: { 'content-length': String(payload.length) } }
+      )
+    }) as unknown as typeof fetch
+
+    const updater = new AppUpdaterService(tmpAppData, retryFetch, { retryDelayMs: 5 })
+    const eventsA: number[] = []
+    const eventsB: number[] = []
+    const [resA, resB] = await Promise.all([
+      updater.downloadUpdate(
+        { version: '2.1.7', downloadUrl: 'https://example.com/2.1.7.exe', assetName: 'Setup-2.1.7.exe' },
+        (p) => eventsA.push(p)
+      ),
+      updater.downloadUpdate(
+        { version: 'v2.1.7', downloadUrl: 'https://example.com/2.1.7.exe', assetName: 'Setup-2.1.7.exe' },
+        (p) => eventsB.push(p)
+      )
+    ])
+
+    expect(attempts).toBe(2)
+    expect(resA.installerPath).toBe(resB.installerPath)
+    expect(eventsA.at(-1)).toBe(100)
+    expect(eventsB.at(-1)).toBe(100)
+
+    const tmpFailDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-upd-fail-'))
+    tempDirs.push(tmpFailDir)
+    const failingFetch = vi.fn(async () => {
+      const err = new TypeError('fetch failed') as TypeError & { cause?: unknown }
+      err.cause = { code: 'ECONNREFUSED', message: 'proxy refused' }
+      throw err
+    }) as unknown as typeof fetch
+
+    const failUpdater = new AppUpdaterService(tmpFailDir, failingFetch, { retryDelayMs: 5 })
+    await expect(
+      failUpdater.downloadUpdate(
+        { version: '2.1.8', downloadUrl: 'https://example.com/2.1.8.exe', assetName: 'Setup-2.1.8.exe' },
+        () => {}
+      )
+    ).rejects.toThrow(/网络请求失败（ECONNREFUSED - proxy refused）/)
+    expect(fs.existsSync(path.join(tmpFailDir, 'updates', 'Setup-2.1.8.exe.part'))).toBe(false)
+  })
 })

@@ -1,6 +1,6 @@
 {
   "name": "inknexus-studio",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "description": "墨枢 InkNexus Studio — Desktop AI Novel & Script Co-Creation Workbench",
   "main": "./out/main/index.js",
   "author": "LilHaopeng",
