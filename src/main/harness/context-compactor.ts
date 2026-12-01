@@ -56,7 +56,7 @@ export function microPruneTurnContent(content: string, maxChars = 1600): string 
 
   // Collapse large injected disk snapshots so they aren't re-expanded inside transcripts
   cleaned = cleaned.replace(
-    /【(?:当前项目磁盘 \.md 文件实存内容|参考磁盘文件[^】]*|世界观设定（已落盘[^）]*）|大纲骨架（已落盘[^）]*）)】[\s\S]{450,}?(?=\n【|$)/g,
+    /【(?:当前项目磁盘 \.md 文件实存内容|项目磁盘实存 \.md 文件[^】]*|参考磁盘文件[^】]*|世界观设定（已落盘[^）]*）|大纲骨架（已落盘[^）]*）)】[\s\S]{450,}?(?=\n【|$)/g,
     (block) => {
       const firstLine = block.split(/\r?\n/)[0]?.trim() || '【磁盘参考资料】'
       return `${firstLine}\n[已省略磁盘原文引用，需要时可从项目磁盘读取最新 .md]`

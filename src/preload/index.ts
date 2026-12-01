@@ -134,6 +134,27 @@ const api = {
       }
     }
   },
+  files: {
+    openWithDefault: (filePath: string) =>
+      ipcRenderer.invoke('files:openWithDefault', filePath) as Promise<{ ok: boolean; error?: string }>,
+    copyFileToClipboard: (filePath: string) =>
+      ipcRenderer.invoke('files:copyFileToClipboard', filePath) as Promise<{
+        ok: boolean
+        mode?: 'file' | 'path'
+        error?: string
+      }>,
+    saveFileAs: (filePath: string, suggestedName?: string) =>
+      ipcRenderer.invoke('files:saveFileAs', filePath, suggestedName) as Promise<{
+        ok: boolean
+        canceled?: boolean
+        savedPath?: string
+        error?: string
+      }>,
+    showInFolder: (filePath: string) =>
+      ipcRenderer.invoke('files:showInFolder', filePath) as Promise<{ ok: boolean; error?: string }>,
+    copyPath: (filePath: string) =>
+      ipcRenderer.invoke('files:copyPath', filePath) as Promise<{ ok: boolean; error?: string }>
+  },
   canon: {
     list: (projectRoot: string) => ipcRenderer.invoke('canon:list', projectRoot) as Promise<string[]>,
     set: (projectRoot: string, relPath: string, locked: boolean) =>

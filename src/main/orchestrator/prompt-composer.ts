@@ -376,42 +376,71 @@ export class PromptComposer {
   composeReviewPrompt(params: {
     round: 1 | 2
     mode: CreationMode
+    subTemplate?: SubTemplateId
     title: string
-    draftText: string
-    referenceContext: string
+    draftText?: string
+    referenceContext?: string
+    diskManifest?: string
+    reviewStandardsMd?: string
+    reviewStandardsPath?: string
   }): string {
+    const standards = params.reviewStandardsMd
+      ? { filePath: params.reviewStandardsPath, content: params.reviewStandardsMd }
+      : this.skillLoader.loadReviewStandardsMarkdown(params.mode, params.subTemplate)
+
+    const standardsBlock = standards.filePath
+      ? `\n【统一审查规范（${standards.filePath}）】\n${standards.content}\n`
+      : `\n【统一审查规范（review-standards.md）】\n${standards.content}\n`
+
+    const jsonSchemaBlock = [
+      `请在回答最开头严格输出如下可解析 JSON 块（以 verdict 字段为主，兼容 status；存在任一 S0/S1 问题必须判 REVISE，仅 S2/S3 可判 PASS）：`,
+      '```json',
+      '{"verdict": "PASS" | "REVISE", "summary": "一句话总评", "issues": ["[严重度·文件位置] 具体问题与修改建议"]}',
+      '```'
+    ].join('\n')
+
+    const materialBlock = params.diskManifest
+      ? [
+          `\n【待审目标目录与磁盘 .md 文件清单（请优先使用文件读取工具直接读取磁盘原文盲审）】`,
+          params.diskManifest,
+          params.referenceContext ? `\n【补充参考说明】\n${params.referenceContext}` : ''
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          params.referenceContext ? `\n【参考设定与上下文】\n${params.referenceContext}\n` : '',
+          `【待审查稿件】\n${params.draftText ?? ''}`
+        ]
+          .filter(Boolean)
+          .join('\n')
+
     if (params.round === 1) {
       return [
-        `你现在担任【一审专业审查员（硬逻辑与正典把关）】。请独立、严格地盲审《${params.title}》（模式：${MODE_LABELS[params.mode]}）的当前稿件。`,
+        `你现在担任【一审专业审查员（硬逻辑与统一规范把关）】。请严格依据《统一审查规范》独立盲审《${params.title}》（模式：${MODE_LABELS[params.mode]}）。`,
         `重点核查：`,
-        `1. 与世界观硬规则、人物核心动机、大纲/节拍因果链是否完全一致，有无吃书、时间线穿帮或战力/信息差漏洞；`,
+        `1. 维度1（逻辑性）与维度7（大纲/世界观遵循度）：因果链、时间线、信息差、角色动机与硬规则闭环；`,
+        `2. 维度2（病句/AI套话）、维度3（错字与标点规范）与维度4（篇幅控制/拒注水）；`,
         params.mode === 'drama-script'
-          ? `2. 严格检查红果 40× 商业红线：单集旁白/OS 占比是否 ≤ 20%，是否可拍可执行（无抽象心理描写）；`
-          : `2. 伏笔投放与回收是否严密，章节末尾是否有真实推进力；`,
-        `3. 若存在明显硬伤，请给出具体定位与可执行的修订要求；若已达标，判定通过。`,
+          ? `3. 严格检查红果 40× 商业红线：单集旁白/OS 占比是否 ≤ 20%，是否可拍可执行（无抽象心理描写）；`
+          : `3. 伏笔投放与回收是否严密，章节末尾是否有真实推进力；`,
+        `4. 若存在任一 S0/S1 硬伤，必须判 REVISE 并给出具体文件/段落定位与可执行修订要求。`,
         '',
-        `请在回答最开头严格输出如下 JSON 块（必须可解析）：`,
-        '```json',
-        '{"verdict": "PASS" | "REVISE", "summary": "一句话总评", "issues": ["问题1", "问题2"]}',
-        '```',
-        params.referenceContext ? `\n【参考设定与上下文】\n${params.referenceContext}\n` : '',
-        `【待审查稿件】\n${params.draftText}`
+        jsonSchemaBlock,
+        standardsBlock,
+        materialBlock
       ].join('\n')
     }
 
     return [
-      `你现在担任【二审资深主笔审查员（文风声口与读者体感终审）】。本稿已通过一审硬逻辑检查，请你换用全新读者与编辑视角复审《${params.title}》。`,
+      `你现在担任【二审资深主笔审查员（文风声口与读者体感终审）】。本稿已通过一审硬逻辑检查，请你换用全新读者与编辑视角并对照《统一审查规范》复审《${params.title}》。`,
       `重点核查：`,
-      `1. 文风声口是否贴合本篇题材，有无滑向千书一面的“AI 翻译腔/工业神态套话/空主语说明文”；`,
-      `2. 节奏呼吸感是否自然（段落长短错落、对白嘴感鲜活、爽点或情绪钩子是否到位）；`,
-      `3. 是否有为了凑字数或解释设定而产生的冗余注水。`,
+      `1. 维度6（文风与文字流畅性）：声口是否贴合本篇题材与原声切片，有无滑向千书一面的“AI 翻译腔/工业神态套话/空主语说明文”；`,
+      `2. 维度5（剧情推进节奏）：段落长短错落、对白嘴感鲜活、爽点或情绪钩子是否到位；`,
+      `3. 维度4 回归核验：排查凑字注水或关键爽点一笔带过，并确保精修建议不破坏一审锁定的硬逻辑与正典边界。`,
       '',
-      `请在回答最开头严格输出如下 JSON 块（必须可解析）：`,
-      '```json',
-      '{"verdict": "PASS" | "REVISE", "summary": "一句话总评", "issues": ["问题1", "问题2"]}',
-      '```',
-      params.referenceContext ? `\n【参考声口与上下文】\n${params.referenceContext}\n` : '',
-      `【待审查稿件】\n${params.draftText}`
+      jsonSchemaBlock,
+      standardsBlock,
+      materialBlock
     ].join('\n')
   }
 
@@ -421,7 +450,8 @@ export class PromptComposer {
     title: string
     mode: CreationMode
     draftRelPath: string
-    diskFilesContext: string
+    diskFilesContext?: string
+    diskManifest?: string
     reviewStandardsMd: string
     reviewStandardsPath?: string
     chapterDirective?: string
@@ -435,12 +465,12 @@ export class PromptComposer {
     if (params.round === 'self') {
       openingSystem = `你是《${params.title}》的作者，现在请立刻切换为【冷静抽离的自审校准视角】，优先核查刚落盘的磁盘 Markdown 文件 \`${params.draftRelPath}\`。`
       focusInstruction =
-        '请对照下方统一审查规范逐项自检（重点看逻辑漏洞、错字病句、篇幅达标度、剧情推进力与是否跑偏大纲/世界观）。若无硬伤，请在开头输出 `{"verdict":"PASS",...}`；若发现问题请输出 `{"verdict":"REVISE",...}` 并列出具体待改段落。'
+        '请对照系统提示中的《统一审查规范》逐项自检（重点看逻辑漏洞、错字病句、篇幅达标度、剧情推进力与是否跑偏大纲/世界观）。若无 S0/S1 硬伤，请在开头输出 `{"verdict":"PASS",...}`；若发现问题请输出 `{"verdict":"REVISE",...}` 并列出具体待改段落。'
     } else if (params.reviewMode === 'single' || params.round === 1) {
       openingSystem =
         params.reviewMode === 'single'
-          ? `你是墨枢独立【全维度审查编辑】（单独审查 · 第 ${roundNum} 轮），由作者直接 @ 你前来审核。请优先读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
-          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审 · 第 ${roundNum} 轮），由作者直接 @ 你审核。请优先依据项目磁盘上的 .md 原文件严格核查。`
+          ? `你是墨枢独立【全维度审查编辑】（单独审查 · 第 ${roundNum} 轮），由作者直接 @ 你前来审核。请直接读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
+          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审 · 第 ${roundNum} 轮），由作者直接 @ 你审核。请直接读取项目磁盘上的 .md 原文件严格核查。`
       focusInstruction = [
         '请严格按照《统一审查规范》核查全部 7 项指标，尤其重点卡关：',
         '- 逻辑性与时间线/信息差漏洞；',
@@ -452,7 +482,7 @@ export class PromptComposer {
           : '- 剧情推进节奏与章节末尾钩子/推力。'
       ].join('\n')
     } else {
-      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本稿已通过一审基础逻辑与规范检查，请优先通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
+      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本稿已通过一审基础逻辑与规范检查，请直接通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
       focusInstruction = [
         '请在确保一审已对齐大纲与世界观的前提下，重点复核：',
         '- 文风定调与文字流畅性（母语语感、去 AI 工业套话与空洞心理说明）；',
@@ -461,23 +491,29 @@ export class PromptComposer {
       ].join('\n')
     }
 
+    const standardsHeader = params.reviewStandardsPath
+      ? `【统一审查规范（${params.reviewStandardsPath}）】`
+      : '【统一审查规范（review-standards.md）】'
+
     const systemPrompt = [
       openingSystem,
       `当前作品：《${params.title}》（类型：${modeLabel}）`,
-      '输出格式硬要求：必须在回答最开头输出可解析 JSON 块：',
+      '输出格式硬要求：必须在回答最开头输出可解析 JSON 块（以 verdict 为主，兼容 status；存在任一 S0/S1 问题必须判 REVISE）：',
       '```json',
-      '{"verdict": "PASS" | "REVISE", "summary": "一句话总结审核结论", "issues": ["具体位置与修改要求1", "具体位置与修改要求2"]}',
+      '{"verdict": "PASS" | "REVISE", "summary": "一句话总结审核结论", "issues": ["[严重度·文件位置] 具体修改要求1", "[严重度·文件位置] 具体修改要求2"]}',
       '```',
-      '若需要打回返修，issues 中务必指出具体的章节/段落锚点与可执行修改方向，便于直接 @作者 返修。'
+      '若需要打回返修，issues 中务必指出具体的章节/段落锚点与可执行修改方向，便于直接 @作者 返修。',
+      '',
+      standardsHeader,
+      params.reviewStandardsMd
     ].join('\n')
 
     const userPrompt = [
       focusInstruction,
       params.chapterDirective ? `\n【篇幅与章节交付约束】\n${params.chapterDirective}` : '',
-      params.reviewStandardsPath
-        ? `\n【统一审查规范文件（${params.reviewStandardsPath}）】\n${params.reviewStandardsMd}`
-        : `\n【统一审查规范（review-standards.md）】\n${params.reviewStandardsMd}`,
-      `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext}`
+      params.diskManifest
+        ? `\n【待审目标目录与磁盘 .md 文件清单（请直接调用文件读取工具读取原文盲审）】\n${params.diskManifest}`
+        : `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext ?? ''}`
     ]
       .filter(Boolean)
       .join('\n')

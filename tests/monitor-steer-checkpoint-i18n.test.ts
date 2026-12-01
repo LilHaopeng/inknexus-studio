@@ -2,7 +2,12 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { detectRepetitionLoop } from '../src/main/harness/swarm-monitor'
+import {
+  MemberWatchdog,
+  detectRepetitionLoop,
+  resolveAdaptiveThinkingOverflowLimit,
+  type MonitorAnomalyEvent
+} from '../src/main/harness/swarm-monitor'
 import { AppDataStore, ensureContentsStructure } from '../src/main/storage/appdata-store'
 import { ProjectManager } from '../src/main/workspace/project-manager'
 import { createNovelCordisKernel } from '../src/main/harness/cordis-kernel'
@@ -60,6 +65,36 @@ describe('SwarmMonitor, Disk Plan Handoff, Checkpoints, Preemptive Steer & i18n'
     const check = detectRepetitionLoop(sparkLoop)
     expect(check.looped).toBe(true)
     expect(check.reason).toBeTruthy()
+  })
+
+  it('never truncates legitimate long thinking (>25k chars) by length and only catches excessive exact-overlap loops', () => {
+    expect(resolveAdaptiveThinkingOverflowLimit('off')).toBe(0)
+    expect(resolveAdaptiveThinkingOverflowLimit('low')).toBe(0)
+    expect(resolveAdaptiveThinkingOverflowLimit('medium')).toBe(0)
+    expect(resolveAdaptiveThinkingOverflowLimit('high')).toBe(0)
+    expect(resolveAdaptiveThinkingOverflowLimit('max')).toBe(0)
+
+    const anomalies: MonitorAnomalyEvent[] = []
+    const wd = new MemberWatchdog({
+      idleTimeoutMs: 0,
+      onAnomaly: (a) => anomalies.push(a)
+    })
+
+    // Simulate >28,000 chars of structured DeepSeek long reasoning reviewing multiple chapters & 7 dimensions
+    for (let i = 1; i <= 500; i++) {
+      wd.feedThinking(
+        `第${i}处核查：检查第${(i % 12) + 1}章第${(i % 30) + 1}段的动作因果、盐税账册数字 ${100 + i} 与角色视线落点，目前该处没有硬伤。`
+      )
+    }
+    expect(anomalies).toHaveLength(0)
+
+    // Now inject an actual excessive verbatim dead loop -> must trigger thinking-loop
+    for (let i = 0; i < 6; i++) {
+      wd.feedThinking('等等我还是不确定这里要不要让主角推门进入仓库，让我重新从头把整段动机推演一遍。')
+    }
+    expect(anomalies).toHaveLength(1)
+    expect(anomalies[0].kind).toBe('thinking-loop')
+    wd.stop()
   })
 
   it('writes plan.md / worldplan.md / outlineplan.md cleanly, enforces milestone stopAfterStage & resumes via continueFromCheckpoint', async () => {

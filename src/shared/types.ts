@@ -476,6 +476,17 @@ export interface ProjectCardPayload {
   changedFiles?: string[]
 }
 
+export interface DocxDeliverablePayload {
+  filePath: string
+  fileName: string
+  title: string
+  projectRoot: string
+  sizeBytes?: number
+  wordCount?: number
+  chapterCount?: number
+  createdAt: number
+}
+
 export interface ConfirmPlanCardPayload {
   id: string
   title: string
@@ -752,6 +763,7 @@ export interface ChatMessage {
     targetRelPath?: string
   }
   projectCard?: ProjectCardPayload
+  docxDeliverable?: DocxDeliverablePayload
   confirmCard?: ConfirmPlanCardPayload
   checkpointCard?: CheckpointCardPayload
   recoveryCard?: MonitorRecoveryCardPayload

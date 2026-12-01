@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,7 +7,13 @@ import {
   ChevronDown,
   ChevronRight,
   Clapperboard,
+  Copy,
+  Download,
+  ExternalLink,
   FileCode2,
+  FileText,
+  FolderOpen,
+  Link2,
   Maximize2,
   PauseCircle,
   Play,
@@ -26,6 +32,7 @@ import type {
   ConfirmPlanCardPayload,
   CreationMode,
   DeliveryBatchMode,
+  DocxDeliverablePayload,
   MilestoneStopAt,
   MonitorRecoveryCardPayload,
   PausedWorkflowPayload,
@@ -1277,6 +1284,193 @@ export const CompactionNoticeCard: React.FC<CompactionNoticeCardProps> = ({ payl
           )}
         </div>
       )}
+    </div>
+  )
+}
+
+function formatFileSizeBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+/* 7. DocxDeliverableCard — Default .docx attachment card delivered on writing completion */
+interface DocxDeliverableCardProps {
+  payload: DocxDeliverablePayload
+  onOpenDefault: (filePath: string) => Promise<void> | void
+  onCopyFile: (filePath: string) => Promise<void> | void
+  onSaveAs: (filePath: string, suggestedName: string) => Promise<void> | void
+  onShowInFolder: (filePath: string) => Promise<void> | void
+  onCopyPath: (filePath: string) => Promise<void> | void
+}
+
+export const DocxDeliverableCard: React.FC<DocxDeliverableCardProps> = ({
+  payload,
+  onOpenDefault,
+  onCopyFile,
+  onSaveAs,
+  onShowInFolder,
+  onCopyPath
+}) => {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuWrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const handleOutside = (ev: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleKey)
+    }
+  }, [menuOpen])
+
+  const metaParts: string[] = []
+  if (payload.chapterCount && payload.chapterCount > 0) {
+    metaParts.push(`${payload.chapterCount} 篇`)
+  }
+  if (payload.wordCount && payload.wordCount > 0) {
+    metaParts.push(`约 ${payload.wordCount.toLocaleString()} 字`)
+  }
+  const sizeLabel = formatFileSizeBytes(payload.sizeBytes)
+  if (sizeLabel) metaParts.push(sizeLabel)
+
+  return (
+    <div
+      data-testid="docx-deliverable-card"
+      className="relative mt-3 max-w-md overflow-visible rounded-2xl border border-blue-500/30 bg-gradient-to-br from-surface-raised via-surface-raised to-blue-500/8 shadow-sm transition hover:border-blue-500/55 hover:shadow-md"
+    >
+      <button
+        type="button"
+        data-testid="docx-deliverable-open-btn"
+        title={`点击使用本机默认软件打开：${payload.filePath}`}
+        onClick={() => void onOpenDefault(payload.filePath)}
+        className="group flex w-full items-center gap-3 rounded-2xl p-3 pr-11 text-left transition hover:bg-blue-500/5"
+      >
+        <div className="flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl bg-gradient-to-br from-[#2B6CB0] to-[#1D4ED8] text-white shadow-sm">
+          <FileText className="h-4.5 w-4.5" />
+          <span className="mt-0.5 text-[0.58rem] font-bold tracking-wider uppercase opacity-95">
+            DOCX
+          </span>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[0.84rem] font-semibold text-text-primary transition group-hover:text-blue-600 dark:group-hover:text-blue-400">
+            {payload.fileName}
+          </div>
+          {metaParts.length > 0 && (
+            <div className="mt-0.5 truncate text-[0.74rem] text-text-secondary">
+              {metaParts.join(' · ')}
+            </div>
+          )}
+          <div className="mt-0.5 flex items-center gap-1 text-[0.7rem] text-text-muted">
+            <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">点击使用本机默认软件查看</span>
+          </div>
+        </div>
+      </button>
+
+      {/* Bottom-right corner dropdown trigger (复制文件 / 另存为 / 打开位置等) */}
+      <div ref={menuWrapRef} className="absolute right-2 bottom-2 z-20">
+        <button
+          type="button"
+          data-testid="docx-deliverable-menu-btn"
+          aria-label="更多文档操作"
+          aria-expanded={menuOpen}
+          title="更多操作（复制文件、另存为、打开位置）"
+          onClick={(e) => {
+            e.stopPropagation()
+            setMenuOpen((v) => !v)
+          }}
+          className={`inline-flex h-6 w-6 items-center justify-center rounded-lg border text-text-secondary shadow-xs transition ${
+            menuOpen
+              ? 'border-accent bg-accent text-on-accent'
+              : 'border-border/80 bg-surface/95 hover:border-accent/60 hover:text-accent'
+          }`}
+        >
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${menuOpen ? 'rotate-180' : ''}`} />
+        </button>
+
+        {menuOpen && (
+          <div
+            data-testid="docx-deliverable-menu"
+            role="menu"
+            onClick={(e) => e.stopPropagation()}
+            className="absolute right-0 top-full z-40 mt-1.5 w-44 rounded-xl border border-border/90 bg-surface-raised p-1 text-xs shadow-xl backdrop-blur-md"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                void onOpenDefault(payload.filePath)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-text-primary transition hover:bg-accent-soft hover:text-accent"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <span>默认软件打开</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                void onCopyFile(payload.filePath)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-text-primary transition hover:bg-accent-soft hover:text-accent"
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0" />
+              <span>复制文件</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                void onSaveAs(payload.filePath, payload.fileName)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-text-primary transition hover:bg-accent-soft hover:text-accent"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              <span>另存为…</span>
+            </button>
+            <div className="my-1 border-t border-border/60" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                void onShowInFolder(payload.filePath)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-text-secondary transition hover:bg-accent-soft hover:text-accent"
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              <span>在文件夹中显示</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                void onCopyPath(payload.filePath)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-text-secondary transition hover:bg-accent-soft hover:text-accent"
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0" />
+              <span>复制文件路径</span>
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

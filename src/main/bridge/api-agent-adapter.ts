@@ -537,35 +537,75 @@ export class ApiAgentRunner {
 
     if (!req.pureDialogue && req.projectRoot && fs.existsSync(req.projectRoot)) {
       toolMap.list_project_files = tool({
-        description: '列出当前作品目录下的文件结构',
-        parameters: z.object({}),
-        execute: async () => {
-          const cid = recordToolStart('list_project_files', '作品目录', '正在查阅作品目录…')
-          const tree = this.projectManager.listAssets(req.projectRoot)
-          const flat: string[] = []
-          const walk = (nodes: typeof tree) => {
-            for (const n of nodes) {
-              if (n.isDirectory && n.children) walk(n.children)
-              else if (!n.isDirectory) flat.push(n.relPath)
+        description: '列出当前作品目录（或指定子目录）下的文件结构与各文件字数',
+        parameters: z.object({
+          subDir: z.string().optional().describe('可选，相对于作品根目录的子目录（如 正文、剧本、规划、设定、大纲）')
+        }),
+        execute: async ({ subDir }) => {
+          const scopeLabel = subDir?.trim() || '作品目录'
+          const cid = recordToolStart('list_project_files', scopeLabel, `正在查阅 ${scopeLabel}…`)
+          try {
+            const targetRoot = subDir?.trim()
+              ? this.projectManager.assertInsideProject(req.projectRoot, subDir.trim())
+              : req.projectRoot
+            if (!fs.existsSync(targetRoot)) {
+              const msg = `目录不存在：${scopeLabel}`
+              recordToolEnd(cid, 'list_project_files', msg, true)
+              return msg
             }
+            const tree = this.projectManager.listAssets(req.projectRoot)
+            const normPrefix = subDir?.trim()
+              ? `${subDir.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`
+              : ''
+            const flat: string[] = []
+            const walk = (nodes: typeof tree) => {
+              for (const n of nodes) {
+                if (n.isDirectory && n.children) {
+                  walk(n.children)
+                } else if (!n.isDirectory) {
+                  const normRel = n.relPath.replace(/\\/g, '/')
+                  if (normPrefix && !normRel.startsWith(normPrefix)) continue
+                  const wc = typeof n.wordCount === 'number' && n.wordCount > 0 ? `（约 ${n.wordCount} 字）` : ''
+                  flat.push(`${normRel}${wc}`)
+                }
+              }
+            }
+            walk(tree)
+            recordToolEnd(cid, 'list_project_files', `共 ${flat.length} 个文件`)
+            return flat.slice(0, 120)
+          } catch (err) {
+            const msg = `列出目录失败：${err instanceof Error ? err.message : String(err)}`
+            recordToolEnd(cid, 'list_project_files', msg, true)
+            return msg
           }
-          walk(tree)
-          recordToolEnd(cid, 'list_project_files', `共 ${flat.length} 个文件`)
-          return flat.slice(0, 80)
         }
       })
 
       toolMap.read_project_file = tool({
-        description: '读取当前作品目录内指定相对路径的设定、大纲或章节文本',
+        description: '读取当前作品目录内指定相对路径的设定、大纲、规划或章节 Markdown 文本（支持分段翻页）',
         parameters: z.object({
-          relPath: z.string().describe('相对于作品根目录的路径')
+          relPath: z.string().describe('相对于作品根目录的路径，例如 正文/第001章_开篇.md 或 规划/worldplan.md'),
+          startChar: z.number().int().min(0).optional().describe('可选，起始字符偏移（默认 0）'),
+          maxChars: z.number().int().min(1000).max(40000).optional().describe('可选，单次读取最大字符数（默认 24000）')
         }),
-        execute: async ({ relPath }) => {
+        execute: async ({ relPath, startChar, maxChars }) => {
+          const offset = typeof startChar === 'number' && startChar > 0 ? startChar : 0
+          const limit = typeof maxChars === 'number' && maxChars > 0 ? Math.min(40000, maxChars) : 24000
           const cid = recordToolStart('read_project_file', relPath, `正在读取 ${relPath}…`)
           try {
             const { content } = this.projectManager.readFile(req.projectRoot, relPath)
-            recordToolEnd(cid, 'read_project_file', `已读取 ${relPath}`)
-            return content.slice(0, 14000)
+            const slice = content.slice(offset, offset + limit)
+            const endPos = offset + slice.length
+            const truncatedNote =
+              endPos < content.length
+                ? `\n\n[文件分段提示：当前已读 ${offset}–${endPos} / 共 ${content.length} 字符；如需继续阅读后文请传入 startChar=${endPos}]`
+                : ''
+            recordToolEnd(
+              cid,
+              'read_project_file',
+              `已读取 ${relPath}（${slice.length}/${content.length} 字符）`
+            )
+            return `${slice}${truncatedNote}`
           } catch (err) {
             const msg = `读取失败：${err instanceof Error ? err.message : String(err)}`
             recordToolEnd(cid, 'read_project_file', msg, true)
@@ -574,50 +614,52 @@ export class ApiAgentRunner {
         }
       })
 
-      toolMap.propose_file_edit = tool({
-        description: '提交对作品内指定文件的修改建议（安全协作模式会转为红绿 Diff 待用户确认）',
-        parameters: z.object({
-          relPath: z.string(),
-          newContent: z.string(),
-          summary: z.string()
-        }),
-        execute: async ({ relPath, newContent, summary }) => {
-          const cid = recordToolStart('propose_file_edit', relPath, `正在撰写/修订 ${relPath}…`)
-          let originalText = ''
-          const abs = this.projectManager.assertInsideProject(req.projectRoot, relPath)
-          if (fs.existsSync(abs)) {
-            originalText = fs.readFileSync(abs, 'utf8')
-          }
-          if (req.permissionMode === 'auto-write') {
-            if (originalText) {
-              this.store.createSnapshot(
-                req.projectRoot,
-                abs,
-                originalText,
-                'ai-before-apply',
-                `AI 自动写入前快照：${summary}`
-              )
+      if (!req.readOnlyTools) {
+        toolMap.propose_file_edit = tool({
+          description: '提交对作品内指定文件的修改建议（安全协作模式会转为红绿 Diff 待用户确认）',
+          parameters: z.object({
+            relPath: z.string(),
+            newContent: z.string(),
+            summary: z.string()
+          }),
+          execute: async ({ relPath, newContent, summary }) => {
+            const cid = recordToolStart('propose_file_edit', relPath, `正在撰写/修订 ${relPath}…`)
+            let originalText = ''
+            const abs = this.projectManager.assertInsideProject(req.projectRoot, relPath)
+            if (fs.existsSync(abs)) {
+              originalText = fs.readFileSync(abs, 'utf8')
             }
-            fs.mkdirSync(path.dirname(abs), { recursive: true })
-            this.projectManager.writeFile(req.projectRoot, relPath, newContent)
-            recordToolEnd(cid, 'propose_file_edit', `已写入 ${relPath}`)
-            return `已写入文件 ${relPath}（已自动保存前置快照）。`
-          }
+            if (req.permissionMode === 'auto-write') {
+              if (originalText) {
+                this.store.createSnapshot(
+                  req.projectRoot,
+                  abs,
+                  originalText,
+                  'ai-before-apply',
+                  `AI 自动写入前快照：${summary}`
+                )
+              }
+              fs.mkdirSync(path.dirname(abs), { recursive: true })
+              this.projectManager.writeFile(req.projectRoot, relPath, newContent)
+              recordToolEnd(cid, 'propose_file_edit', `已写入 ${relPath}`)
+              return `已写入文件 ${relPath}（已自动保存前置快照）。`
+            }
 
-          const proposal: DiffProposal = {
-            id: `diff_${Date.now()}`,
-            filePath: relPath,
-            originalText,
-            proposedText: newContent,
-            summary,
-            status: 'pending',
-            createdAt: Date.now()
+            const proposal: DiffProposal = {
+              id: `diff_${Date.now()}`,
+              filePath: relPath,
+              originalText,
+              proposedText: newContent,
+              summary,
+              status: 'pending',
+              createdAt: Date.now()
+            }
+            req.onEvent({ requestId: req.requestId, type: 'diff_proposal', proposal })
+            recordToolEnd(cid, 'propose_file_edit', `已生成修订 Diff：${relPath}`)
+            return `已生成针对 ${relPath} 的红绿修订对比，等待作者在编辑器内确认。`
           }
-          req.onEvent({ requestId: req.requestId, type: 'diff_proposal', proposal })
-          recordToolEnd(cid, 'propose_file_edit', `已生成修订 Diff：${relPath}`)
-          return `已生成针对 ${relPath} 的红绿修订对比，等待作者在编辑器内确认。`
-        }
-      })
+        })
+      }
     }
 
     if (req.webSearchEnabled === true) {
@@ -721,16 +763,6 @@ export class ApiAgentRunner {
             prompt: req.userPrompt
           }
 
-    const result = await streamText({
-      model,
-      system: req.systemPrompt,
-      ...streamPayload,
-      tools,
-      maxSteps: 6,
-      abortSignal: req.signal,
-      providerOptions: Object.keys(providerOptions).length > 0 ? (providerOptions as never) : undefined
-    })
-
     let fullText = ''
     let thinkingText = ''
     let lastTelemetryEmitAt = 0
@@ -740,7 +772,7 @@ export class ApiAgentRunner {
     let cacheReadTokens = 0
     let cacheWriteTokens = 0
     let lastProviderMetadata: unknown
-    const thinkSplitter = new StreamingThinkingTagParser()
+    let thinkSplitter = new StreamingThinkingTagParser()
 
     const emitTelemetryDelta = (delta: string, kind: 'thinking' | 'text') => {
       const snap = tracker.onDelta(delta, kind)
@@ -781,69 +813,106 @@ export class ApiAgentRunner {
       }
     }
 
-    for await (const part of result.fullStream) {
-      if (req.signal?.aborted) {
-        throw req.signal.reason ?? new DOMException('Aborted', 'AbortError')
+    const consumeStream = async (activeTools: typeof tools) => {
+      const result = await streamText({
+        model,
+        system: req.systemPrompt,
+        ...streamPayload,
+        tools: activeTools,
+        maxSteps: req.readOnlyTools ? 12 : 8,
+        abortSignal: req.signal,
+        providerOptions: Object.keys(providerOptions).length > 0 ? (providerOptions as never) : undefined
+      })
+
+      for await (const part of result.fullStream) {
+        if (req.signal?.aborted) {
+          throw req.signal.reason ?? new DOMException('Aborted', 'AbortError')
+        }
+        if (part.type === 'reasoning') {
+          emitThinkingDelta(part.textDelta)
+        } else if (part.type === 'text-delta') {
+          routeParsedChunks(thinkSplitter.push(part.textDelta))
+        } else if (part.type === 'step-finish') {
+          if (part.usage) {
+            if (typeof part.usage.promptTokens === 'number' && Number.isFinite(part.usage.promptTokens)) {
+              promptTokens = part.usage.promptTokens
+            }
+            if (typeof part.usage.completionTokens === 'number' && Number.isFinite(part.usage.completionTokens)) {
+              completionTokens += part.usage.completionTokens
+            }
+          }
+          const meta = part.providerMetadata ?? part.experimental_providerMetadata
+          if (meta) {
+            lastProviderMetadata = meta
+            const stepCache = extractCacheTokensFromMetadata(meta)
+            cacheReadTokens = Math.max(cacheReadTokens, stepCache.cacheReadTokens)
+            cacheWriteTokens = Math.max(cacheWriteTokens, stepCache.cacheWriteTokens)
+          }
+          const stepTelemetry = tracker.finalizeExact({
+            promptTokens,
+            completionTokens,
+            cacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : undefined,
+            cacheWriteTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
+            providerMetadata: lastProviderMetadata,
+            sourceLabel: `${req.selection.backendId} API 精确统计`
+          })
+          if (!stepTelemetry.isEstimated) {
+            hasExactTelemetry = true
+          }
+          lastTelemetryEmitAt = Date.now()
+          if (!hasExactTelemetry || !stepTelemetry.isEstimated) {
+            req.onEvent({ requestId: req.requestId, type: 'telemetry', telemetry: stepTelemetry })
+          }
+        } else if (part.type === 'finish') {
+          if (part.usage) {
+            if (typeof part.usage.promptTokens === 'number' && Number.isFinite(part.usage.promptTokens)) {
+              promptTokens = part.usage.promptTokens
+            }
+            if (typeof part.usage.completionTokens === 'number' && Number.isFinite(part.usage.completionTokens)) {
+              completionTokens = Math.max(completionTokens, part.usage.completionTokens)
+            }
+          }
+          const finishMeta =
+            (part as { providerMetadata?: unknown; experimental_providerMetadata?: unknown }).providerMetadata ??
+            (part as { experimental_providerMetadata?: unknown }).experimental_providerMetadata
+          if (finishMeta) {
+            lastProviderMetadata = finishMeta
+            const finishCache = extractCacheTokensFromMetadata(finishMeta)
+            cacheReadTokens = Math.max(cacheReadTokens, finishCache.cacheReadTokens)
+            cacheWriteTokens = Math.max(cacheWriteTokens, finishCache.cacheWriteTokens)
+          }
+        } else if (part.type === 'error') {
+          throw part.error instanceof Error ? part.error : new Error(String(part.error))
+        }
       }
-      if (part.type === 'reasoning') {
-        emitThinkingDelta(part.textDelta)
-      } else if (part.type === 'text-delta') {
-        routeParsedChunks(thinkSplitter.push(part.textDelta))
-      } else if (part.type === 'step-finish') {
-        if (part.usage) {
-          if (typeof part.usage.promptTokens === 'number' && Number.isFinite(part.usage.promptTokens)) {
-            promptTokens = part.usage.promptTokens
-          }
-          if (typeof part.usage.completionTokens === 'number' && Number.isFinite(part.usage.completionTokens)) {
-            completionTokens += part.usage.completionTokens
-          }
-        }
-        const meta = part.providerMetadata ?? part.experimental_providerMetadata
-        if (meta) {
-          lastProviderMetadata = meta
-          const stepCache = extractCacheTokensFromMetadata(meta)
-          cacheReadTokens = Math.max(cacheReadTokens, stepCache.cacheReadTokens)
-          cacheWriteTokens = Math.max(cacheWriteTokens, stepCache.cacheWriteTokens)
-        }
-        const stepTelemetry = tracker.finalizeExact({
-          promptTokens,
-          completionTokens,
-          cacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : undefined,
-          cacheWriteTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
-          providerMetadata: lastProviderMetadata,
-          sourceLabel: `${req.selection.backendId} API 精确统计`
-        })
-        if (!stepTelemetry.isEstimated) {
-          hasExactTelemetry = true
-        }
-        lastTelemetryEmitAt = Date.now()
-        if (!hasExactTelemetry || !stepTelemetry.isEstimated) {
-          req.onEvent({ requestId: req.requestId, type: 'telemetry', telemetry: stepTelemetry })
-        }
-      } else if (part.type === 'finish') {
-        if (part.usage) {
-          if (typeof part.usage.promptTokens === 'number' && Number.isFinite(part.usage.promptTokens)) {
-            promptTokens = part.usage.promptTokens
-          }
-          if (typeof part.usage.completionTokens === 'number' && Number.isFinite(part.usage.completionTokens)) {
-            completionTokens = Math.max(completionTokens, part.usage.completionTokens)
-          }
-        }
-        const finishMeta =
-          (part as { providerMetadata?: unknown; experimental_providerMetadata?: unknown }).providerMetadata ??
-          (part as { experimental_providerMetadata?: unknown }).experimental_providerMetadata
-        if (finishMeta) {
-          lastProviderMetadata = finishMeta
-          const finishCache = extractCacheTokensFromMetadata(finishMeta)
-          cacheReadTokens = Math.max(cacheReadTokens, finishCache.cacheReadTokens)
-          cacheWriteTokens = Math.max(cacheWriteTokens, finishCache.cacheWriteTokens)
-        }
-      } else if (part.type === 'error') {
-        throw part.error instanceof Error ? part.error : new Error(String(part.error))
-      }
+
+      routeParsedChunks(thinkSplitter.flush())
+      return result
     }
 
-    routeParsedChunks(thinkSplitter.flush())
+    let result: Awaited<ReturnType<typeof consumeStream>>
+    try {
+      result = await consumeStream(tools)
+    } catch (streamErr) {
+      const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr)
+      const isToolUnsupported =
+        Boolean(tools) &&
+        !fullText &&
+        !req.signal?.aborted &&
+        /(?:tools?|function.?call(?:ing)?).{0,24}(?:not supported|unsupported|invalid|not available)|does not support (?:tools?|function)/i.test(
+          errMsg
+        )
+      if (!isToolUnsupported) {
+        throw streamErr
+      }
+      thinkSplitter = new StreamingThinkingTagParser()
+      req.onEvent({
+        requestId: req.requestId,
+        type: 'status',
+        status: '当前模型端点不支持工具调用，自动切回纯文本通道继续…'
+      })
+      result = await consumeStream(undefined)
+    }
 
     if (!lastProviderMetadata) {
       try {

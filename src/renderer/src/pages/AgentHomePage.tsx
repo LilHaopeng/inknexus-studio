@@ -80,6 +80,7 @@ import {
   CompactionNoticeCard,
   ComposedPromptChip,
   ConfirmPlanCard,
+  DocxDeliverableCard,
   MonitorRecoveryCard,
   PausedWorkflowCard,
   ProjectDeliverableCard,
@@ -2356,36 +2357,30 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
             data-testid="agent-home-center-canvas"
             className="relative flex h-full flex-col overflow-hidden bg-gradient-to-b from-transparent via-appbg/25 to-appbg/70"
           >
-            {/* Minimal Floating Top-Right Sidebar Toggle + One-Time Collaboration Reminder */}
-            <div className="pointer-events-none absolute top-2.5 right-3 z-20 flex items-center justify-end">
-              <button
-                type="button"
-                data-testid="toggle-right-sidebar-btn"
-                aria-label={
-                  rightCollapsed
-                    ? workingMembers.length > 0
+            {/* Minimal Floating Top-Right Expand Button (only shown when right sidebar is collapsed) */}
+            {rightCollapsed && (
+              <div className="pointer-events-none absolute top-2.5 right-3 z-20 flex items-center justify-end">
+                <button
+                  type="button"
+                  data-testid="toggle-right-sidebar-btn"
+                  aria-label={
+                    workingMembers.length > 0
                       ? `展开右侧面板（创作组协作中 ${workingMembers.length}）`
                       : '展开右侧面板'
-                    : '收起右侧面板'
-                }
-                title={
-                  rightCollapsed
-                    ? workingMembers.length > 0
+                  }
+                  title={
+                    workingMembers.length > 0
                       ? `展开右侧创作组（协作中 ${workingMembers.length}） / 工程编辑器`
                       : '展开右侧创作组 / 工程编辑器'
-                    : '收起右侧面板'
-                }
-                onClick={() => setRightCollapsed((v) => !v)}
-                className={`pointer-events-auto inline-flex items-center justify-center rounded-xl border text-xs font-medium shadow-sm backdrop-blur-md transition ${
-                  rightCollapsed && !hasSidebarReminder
-                    ? 'h-8 w-8 border-border/80 bg-surface-raised/90 p-0 text-text-secondary hover:border-accent/50 hover:text-accent'
-                    : hasSidebarReminder
-                      ? 'gap-1.5 border-accent/60 bg-accent-soft/95 px-2.5 py-1.5 text-accent ring-2 ring-accent/20 hover:bg-accent hover:text-on-accent'
-                      : 'gap-1.5 border-border/80 bg-surface-raised/90 px-2.5 py-1.5 text-text-secondary hover:border-accent/50 hover:text-accent'
-                }`}
-              >
-                {rightCollapsed ? (
-                  hasSidebarReminder ? (
+                  }
+                  onClick={() => setRightCollapsed(false)}
+                  className={`pointer-events-auto inline-flex items-center justify-center rounded-xl border text-xs font-medium shadow-sm backdrop-blur-md transition ${
+                    !hasSidebarReminder
+                      ? 'h-8 w-8 border-border/80 bg-surface-raised/90 p-0 text-text-secondary hover:border-accent/50 hover:text-accent'
+                      : 'gap-1.5 border-accent/60 bg-accent-soft/95 px-2.5 py-1.5 text-accent ring-2 ring-accent/20 hover:bg-accent hover:text-on-accent'
+                  }`}
+                >
+                  {hasSidebarReminder ? (
                     <>
                       <PanelRightOpen className="h-3.5 w-3.5" />
                       <span>
@@ -2397,15 +2392,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                     </>
                   ) : (
                     <PanelRightOpen className="h-4 w-4" />
-                  )
-                ) : (
-                  <>
-                    <PanelRightClose className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">收起侧栏</span>
-                  </>
-                )}
-              </button>
-            </div>
+                  )}
+                </button>
+              </div>
+            )}
 
             {/* Main Scrollable Chat Transcript */}
             <div
@@ -2421,7 +2411,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                 if (selectionPopup) setSelectionPopup(null)
               }}
               className={`flex-1 overflow-y-auto px-5 pb-4 ${
-                messages.length > 0 || isGenerating ? 'pt-12' : 'pt-4'
+                rightCollapsed && (messages.length > 0 || isGenerating) ? 'pt-12' : 'pt-4'
               }`}
             >
               <div className="mx-auto flex min-h-full max-w-3xl flex-col space-y-4">
@@ -2760,6 +2750,53 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                                 onOpenFullWorkbench={(root, rel) =>
                                   void openFullWorkbench(root, rel)
                                 }
+                              />
+                            )}
+
+                            {msg.docxDeliverable && (
+                              <DocxDeliverableCard
+                                payload={msg.docxDeliverable}
+                                onOpenDefault={async (filePath) => {
+                                  const res = await window.inknexus.files.openWithDefault(filePath)
+                                  if (!res.ok) {
+                                    toast.error(res.error || '无法打开文档，请确认文件存在且本机已安装 Word/WPS')
+                                  }
+                                }}
+                                onCopyFile={async (filePath) => {
+                                  const res = await window.inknexus.files.copyFileToClipboard(filePath)
+                                  if (res.ok) {
+                                    toast.success(
+                                      res.mode === 'file'
+                                        ? '已复制 .docx 文件到剪贴板，可直接粘贴到文件夹或聊天软件'
+                                        : '已复制文档路径到剪贴板'
+                                    )
+                                  } else {
+                                    toast.error(res.error || '复制文件失败')
+                                  }
+                                }}
+                                onSaveAs={async (filePath, suggestedName) => {
+                                  const res = await window.inknexus.files.saveFileAs(filePath, suggestedName)
+                                  if (res.canceled) return
+                                  if (res.ok && res.savedPath) {
+                                    toast.success(`已另存为：${res.savedPath}`)
+                                  } else {
+                                    toast.error(res.error || '另存为失败')
+                                  }
+                                }}
+                                onShowInFolder={async (filePath) => {
+                                  const res = await window.inknexus.files.showInFolder(filePath)
+                                  if (!res.ok) {
+                                    toast.error(res.error || '无法打开所在文件夹')
+                                  }
+                                }}
+                                onCopyPath={async (filePath) => {
+                                  const res = await window.inknexus.files.copyPath(filePath)
+                                  if (res.ok) {
+                                    toast.success('已复制文档路径')
+                                  } else {
+                                    toast.error(res.error || '复制路径失败')
+                                  }
+                                }}
                               />
                             )}
                           </div>
@@ -3803,7 +3840,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
               maxSize={58}
             >
               <aside className="flex h-full flex-col overflow-hidden border-l border-border bg-surface/85 backdrop-blur-md">
-                {/* Right Pane Top Tabs */}
+                {/* Right Pane Top Tabs + Inside Collapse Toggle */}
                 <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/75 bg-surface-raised/85 px-3 py-2">
                   <div className="grid flex-1 grid-cols-2 gap-1 rounded-xl border border-border bg-surface p-0.5 text-xs">
                     <button
@@ -3853,6 +3890,17 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                       )}
                     </button>
                   </div>
+                  <button
+                    type="button"
+                    data-testid="toggle-right-sidebar-btn"
+                    aria-label="收起右侧面板"
+                    title="收起侧栏"
+                    onClick={() => setRightCollapsed(true)}
+                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl border border-border/80 bg-surface px-2 text-xs font-medium text-text-secondary transition hover:border-accent/50 hover:text-accent"
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                    <span className="hidden xl:inline">收起</span>
+                  </button>
                 </div>
 
                 {/* Tab 1: Crew Swarm Panel */}

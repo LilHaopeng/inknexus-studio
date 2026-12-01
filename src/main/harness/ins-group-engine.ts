@@ -1,4 +1,5 @@
 import crypto from 'crypto'
+import fs from 'fs'
 import path from 'path'
 import type {
   AgentSelection,
@@ -15,6 +16,7 @@ import type {
   ConfirmPlanCardPayload,
   CreationMode,
   DeliveryBatchMode,
+  DocxDeliverablePayload,
   MilestoneStopAt,
   MonitorRecoveryCardPayload,
   PausedWorkflowPayload,
@@ -70,10 +72,16 @@ import {
   formatWordCountToleranceLabel,
   getWritingStyleLabel
 } from '@shared/creation-spec'
-import { FALLBACK_REVIEW_STANDARDS_MD } from '../orchestrator/skill-loader'
+import {
+  FALLBACK_OUTLINE_AUDIT_STANDARDS_MD,
+  FALLBACK_REVIEW_STANDARDS_MD,
+  FALLBACK_WORLD_AUDIT_STANDARDS_MD
+} from '../orchestrator/skill-loader'
 import { parseReviewOutput } from '../swarm/swarm-coordinator'
 import { computeSessionTitle } from '@shared/session-title'
 import { ProjectManager } from '../workspace/project-manager'
+import { scanExportableAssets } from '../workspace/project-export'
+import { buildSimpleDocxBuffer } from '../workspace/python-runner'
 import type { NovelCordisKernel } from './cordis-kernel'
 import { NovelToolExecutor } from './novel-tools-plugin'
 import { TokenMeterService, estimateCjkTokens } from './token-meter-plugin'
@@ -234,6 +242,7 @@ export interface InsGroupRunAgentParams {
   userPrompt: string
   imageAttachments?: ChatImageAttachment[]
   pureDialogue?: boolean
+  readOnlyTools?: boolean
   webSearchEnabled?: boolean
   projectRoot?: string
   signal: AbortSignal
@@ -256,6 +265,18 @@ export interface InsGroupEngineOptions {
   tokenMeter?: TokenMeterService
   kernel?: NovelCordisKernel
   loadReviewStandards?: (mode: CreationMode, subTemplate?: SubTemplateId) => { filePath?: string; content: string }
+  loadStageReviewStandards?: (
+    stage: 'world' | 'outline' | 'draft',
+    mode: CreationMode,
+    subTemplate?: SubTemplateId
+  ) => { filePath?: string; content: string }
+  exportDeliverableDocx?: (params: {
+    projectRoot: string
+    title: string
+    mode: CreationMode
+    deliveredFiles: string[]
+  }) => Promise<DocxDeliverablePayload | null>
+  reviewDeliveryMode?: 'disk-path' | 'inline'
   runAgent: (params: InsGroupRunAgentParams) => Promise<InsGroupRunAgentResult | string>
   onSessionUpdated?: (session: AgentSessionRecord) => void
   minTimerDelayMs?: number
@@ -414,6 +435,9 @@ export class InsGroupEngine {
   private readonly tokenMeter: TokenMeterService
   private readonly kernel?: NovelCordisKernel
   private readonly loadReviewStandardsFn?: InsGroupEngineOptions['loadReviewStandards']
+  private readonly loadStageReviewStandardsFn?: InsGroupEngineOptions['loadStageReviewStandards']
+  private readonly exportDeliverableDocxFn?: InsGroupEngineOptions['exportDeliverableDocx']
+  private readonly reviewDeliveryMode: 'disk-path' | 'inline'
   private readonly runAgentFn: InsGroupEngineOptions['runAgent']
   private readonly onSessionUpdated?: (session: AgentSessionRecord) => void
   private readonly minTimerDelayMs: number
@@ -443,6 +467,9 @@ export class InsGroupEngine {
     this.tokenMeter = options.tokenMeter ?? new TokenMeterService({ kernel: options.kernel })
     this.kernel = options.kernel
     this.loadReviewStandardsFn = options.loadReviewStandards
+    this.loadStageReviewStandardsFn = options.loadStageReviewStandards
+    this.exportDeliverableDocxFn = options.exportDeliverableDocx
+    this.reviewDeliveryMode = options.reviewDeliveryMode ?? 'disk-path'
     this.runAgentFn = options.runAgent
     this.onSessionUpdated = options.onSessionUpdated
     this.minTimerDelayMs = Math.max(10, options.minTimerDelayMs ?? 1000)
@@ -1186,6 +1213,7 @@ export class InsGroupEngine {
     userPrompt: string
     imageAttachments?: ChatImageAttachment[]
     pureDialogue?: boolean
+    readOnlyTools?: boolean
     webSearchEnabled?: boolean
     taskTitle?: string
     onStreamEvent?: (ev: StreamChunkEvent) => void
@@ -1472,6 +1500,8 @@ export class InsGroupEngine {
             userPrompt: attemptPrompt,
             imageAttachments: params.imageAttachments,
             pureDialogue: params.pureDialogue,
+            readOnlyTools:
+              params.readOnlyTools ?? (member.role === 'reviewer1' || member.role === 'reviewer2'),
             webSearchEnabled: effectiveWebSearch,
             projectRoot: session.activeProjectRoot,
             signal: controller.signal,
@@ -2056,6 +2086,422 @@ export class InsGroupEngine {
     }
   }
 
+  private resolveStageReviewStandards(
+    stage: 'world' | 'outline' | 'draft',
+    mode: CreationMode,
+    subTemplate?: SubTemplateId
+  ): { filePath?: string; content: string } {
+    if (this.loadStageReviewStandardsFn) {
+      return this.loadStageReviewStandardsFn(stage, mode, subTemplate)
+    }
+    if (stage === 'draft') {
+      return (
+        this.loadReviewStandardsFn?.(mode, subTemplate) ?? {
+          content: FALLBACK_REVIEW_STANDARDS_MD
+        }
+      )
+    }
+    return {
+      content:
+        stage === 'world'
+          ? FALLBACK_WORLD_AUDIT_STANDARDS_MD
+          : FALLBACK_OUTLINE_AUDIT_STANDARDS_MD
+    }
+  }
+
+  private collectDiskMarkdownManifest(
+    projectRoot: string,
+    opts: {
+      primaryRelPaths?: string[]
+      stage: 'world' | 'outline' | 'draft'
+      mode: CreationMode
+    }
+  ): {
+    manifestText: string
+    targetDir: string
+    primaryFiles: string[]
+  } {
+    const normalizedPrimaries = Array.from(
+      new Set(
+        (opts.primaryRelPaths ?? [])
+          .map((p) => p.replace(/\\/g, '/').trim())
+          .filter(Boolean)
+      )
+    )
+    const defaultTargetDir =
+      opts.stage === 'world' || opts.stage === 'outline'
+        ? '规划/'
+        : opts.mode === 'drama-script'
+          ? '剧本/'
+          : '正文/'
+    const firstPrimaryDir =
+      normalizedPrimaries[0] && normalizedPrimaries[0].includes('/')
+        ? `${normalizedPrimaries[0].slice(0, normalizedPrimaries[0].lastIndexOf('/') + 1)}`
+        : defaultTargetDir
+
+    const entries: Array<{ relPath: string; absPath: string; chars: number; group: string }> = []
+    try {
+      const tree = this.projectManager.listAssets(projectRoot)
+      const walk = (nodes: ReturnType<ProjectManager['listAssets']>) => {
+        for (const n of nodes) {
+          if (n.isDirectory && n.children) {
+            walk(n.children)
+          } else if (!n.isDirectory && /\.(md|txt)$/i.test(n.relPath)) {
+            const rel = n.relPath.replace(/\\/g, '/')
+            let chars = typeof n.wordCount === 'number' && n.wordCount > 0 ? n.wordCount : 0
+            if (!chars) {
+              try {
+                chars = this.projectManager.readFile(projectRoot, rel).content.replace(/\s+/g, '').length
+              } catch {
+                chars = 0
+              }
+            }
+            const group =
+              rel.startsWith('正文/') || rel.startsWith('剧本/')
+                ? '正文与剧本'
+                : rel.startsWith('大纲/') || rel.startsWith('阶段细纲/') || rel.includes('outlineplan')
+                  ? '大纲与细纲'
+                  : rel.startsWith('设定/') || rel.startsWith('规划/')
+                    ? '规划与世界观'
+                    : rel.startsWith('追踪/')
+                      ? '连续性台账'
+                      : '其他参考'
+            entries.push({
+              relPath: rel,
+              absPath: path.resolve(projectRoot, rel),
+              chars,
+              group
+            })
+          }
+        }
+      }
+      walk(tree)
+    } catch {
+      // ignore scan failure
+    }
+
+    const primarySet = new Set(normalizedPrimaries)
+    const primaryEntries = normalizedPrimaries.map((rel) => {
+      const found = entries.find((e) => e.relPath === rel)
+      return (
+        found ?? {
+          relPath: rel,
+          absPath: path.resolve(projectRoot, rel),
+          chars: 0,
+          group: '待审目标'
+        }
+      )
+    })
+
+    const groupedRefs = new Map<string, typeof entries>()
+    for (const e of entries) {
+      if (primarySet.has(e.relPath)) continue
+      const list = groupedRefs.get(e.group) ?? []
+      list.push(e)
+      groupedRefs.set(e.group, list)
+    }
+
+    const lines: string[] = [
+      `- 作品根目录：\`${path.resolve(projectRoot)}\``,
+      `- 本轮核心待审目录：\`${firstPrimaryDir}\``,
+      '- 本轮优先待审文件（请使用文件读取工具完整读取，严禁凭文件名或对话摘要盲审）：'
+    ]
+    if (primaryEntries.length > 0) {
+      primaryEntries.forEach((pe, idx) => {
+        const wcLabel = pe.chars > 0 ? `约 ${pe.chars.toLocaleString()} 字｜` : ''
+        lines.push(`  ${idx + 1}. \`${pe.relPath}\`（${wcLabel}磁盘路径：\`${pe.absPath}\`）`)
+      })
+    } else {
+      lines.push(`  1. 请先调用 \`list_project_files\` 查看 \`${firstPrimaryDir}\` 下的最新 \`.md\` 文件并读取。`)
+    }
+
+    if (groupedRefs.size > 0) {
+      lines.push('- 同工程可按需查阅的上位设定 / 大纲 / 台账文件：')
+      for (const groupName of ['规划与世界观', '大纲与细纲', '连续性台账', '正文与剧本', '其他参考']) {
+        const list = groupedRefs.get(groupName)
+        if (!list || list.length === 0) continue
+        const items = list
+          .slice(0, 12)
+          .map((e) => `\`${e.relPath}\`${e.chars > 0 ? `(${e.chars.toLocaleString()}字)` : ''}`)
+          .join('、')
+        const extra = list.length > 12 ? ` 等共 ${list.length} 份` : ''
+        lines.push(`  - 【${groupName}】${items}${extra}`)
+      }
+    }
+
+    lines.push(
+      '- 读取指引：请直接调用 `read_project_file`（或本地文件 `Read` 工具，传入相对路径或上述绝对路径）读取待审 `.md` 及必要的上位设定/大纲文件全文后出具审校结论；若单文件超长可分段翻页读取，勿遗漏后半段。'
+    )
+
+    return {
+      manifestText: lines.join('\n'),
+      targetDir: firstPrimaryDir,
+      primaryFiles: primaryEntries.map((p) => p.relPath)
+    }
+  }
+
+  private collectTargetedInlineFallback(
+    projectRoot: string,
+    primaryRelPaths: string[],
+    stage: 'world' | 'outline' | 'draft',
+    maxChars = 14000
+  ): string {
+    const orderedCandidates: string[] = []
+    const pushUnique = (rel: string) => {
+      const norm = rel.replace(/\\/g, '/').trim()
+      if (norm && !orderedCandidates.includes(norm)) orderedCandidates.push(norm)
+    }
+    for (const rel of primaryRelPaths) pushUnique(rel)
+    if (stage === 'world') {
+      pushUnique('规划/plan.md')
+    } else if (stage === 'outline') {
+      pushUnique('规划/worldplan.md')
+      pushUnique('规划/plan.md')
+    } else {
+      pushUnique('规划/outlineplan.md')
+      pushUnique('规划/worldplan.md')
+      pushUnique('规划/plan.md')
+    }
+
+    const sections: string[] = []
+    let remaining = maxChars
+    for (const rel of orderedCandidates) {
+      if (remaining <= 300) break
+      try {
+        const raw = this.projectManager.readFile(projectRoot, rel).content.trim()
+        if (!raw) continue
+        const chunk = raw.length > remaining ? `${raw.slice(0, remaining)}\n...（截断）` : raw
+        sections.push(`### ${rel}\n${chunk}`)
+        remaining -= chunk.length
+      } catch {
+        // ignore missing candidate
+      }
+    }
+    if (sections.length === 0) {
+      return this.collectDiskMarkdownContext(projectRoot, maxChars)
+    }
+    return sections.join('\n\n')
+  }
+
+  private responseIndicatesMissingDiskAccess(text: string, toolLogs: ChatToolLogItem[]): boolean {
+    if (toolLogs.length > 0) return false
+    const clean = (text || '').trim()
+    if (!clean) return true
+    return /无法(?:直接)?(?:读取|访问|打开|查看).{0,14}(?:本地|磁盘|文件|目录)|请(?:直接)?(?:粘贴|提供|发送|附上).{0,14}(?:正文|原文|文件内容|待审稿件|稿件内容)|没有(?:提供|附上|包含).{0,12}(?:正文|稿件|文件内容)|看不到.{0,10}(?:文件|正文|内容)|cannot\s+(?:read|access)\s+(?:local\s+)?files|no\s+(?:file|disk)\s+access/i.test(
+      clean
+    )
+  }
+
+  private async generateDeliverableDocx(params: {
+    projectRoot: string
+    title: string
+    mode: CreationMode
+    deliveredFiles: string[]
+  }): Promise<DocxDeliverablePayload | null> {
+    if (!params.projectRoot || !fs.existsSync(params.projectRoot)) return null
+
+    if (this.exportDeliverableDocxFn) {
+      try {
+        const custom = await this.exportDeliverableDocxFn(params)
+        if (custom && custom.filePath && fs.existsSync(custom.filePath)) {
+          return custom
+        }
+      } catch {
+        // Fall through to pure-TS fallback below
+      }
+    }
+
+    try {
+      const assets = scanExportableAssets(params.projectRoot)
+      const proseAssets = assets.filter((f) => f.category === 'prose')
+      const outlineAssets = assets.filter((f) => f.category === 'outline')
+      const worldAssets = assets.filter((f) => f.category === 'world')
+
+      let selected = proseAssets
+      if (selected.length === 0) selected = outlineAssets
+      if (selected.length === 0) selected = worldAssets
+
+      const sections: Array<{ heading: string; body: string }> = []
+      if (selected.length > 0) {
+        for (const item of selected) {
+          const raw = fs.readFileSync(item.absPath, 'utf8')
+          const clean = stripAgentMarkupForDisplay(raw).trim()
+          if (!clean) continue
+          sections.push({ heading: item.heading, body: clean })
+        }
+      } else {
+        for (const rel of params.deliveredFiles) {
+          try {
+            const abs = this.projectManager.assertInsideProject(params.projectRoot, rel)
+            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue
+            const raw = fs.readFileSync(abs, 'utf8')
+            const clean = stripAgentMarkupForDisplay(raw).trim()
+            if (!clean) continue
+            sections.push({
+              heading: path.basename(abs).replace(/\.(md|txt)$/i, ''),
+              body: clean
+            })
+          } catch {
+            // skip invalid relative path
+          }
+        }
+      }
+
+      if (sections.length === 0) return null
+
+      const deliveryDir = path.join(params.projectRoot, '交付')
+      fs.mkdirSync(deliveryDir, { recursive: true })
+      const safeTitle = params.title.trim().replace(/[\\/:*?"<>|]/g, '_') || path.basename(params.projectRoot)
+      const fileName = `《${safeTitle}》_交付.docx`
+      const outPath = path.join(deliveryDir, fileName)
+      const buf = buildSimpleDocxBuffer(params.title, sections)
+      fs.writeFileSync(outPath, buf)
+
+      const wordCount = sections.reduce((sum, s) => sum + s.body.replace(/\s+/g, '').length, 0)
+      return {
+        filePath: outPath,
+        fileName,
+        title: params.title,
+        projectRoot: params.projectRoot,
+        sizeBytes: buf.length,
+        wordCount,
+        chapterCount: sections.length,
+        createdAt: Date.now()
+      }
+    } catch {
+      return null
+    }
+  }
+
+  private async invokeReviewerWithDiskHandoff(params: {
+    session: AgentSessionRecord
+    reviewer: SwarmMemberRecord
+    reviewMode: ReviewMode
+    round: 1 | 2
+    artifactStage: 'world' | 'outline' | 'draft'
+    title: string
+    mode: CreationMode
+    subTemplate?: SubTemplateId
+    projectRoot: string
+    primaryRelPaths: string[]
+    fallbackInlineText?: string
+    chapterDirective?: string
+    attempt: number
+    taskTitle: string
+    onStreamEvent?: (ev: StreamChunkEvent) => void
+  }): Promise<{
+    fullText: string
+    thinkingText: string
+    telemetry: AgentTelemetrySnapshot
+    toolLogs: ChatToolLogItem[]
+    durationMs: number
+  }> {
+    const draftRelPath = params.primaryRelPaths[0] ?? ''
+    const useInlineDirectly = this.reviewDeliveryMode === 'inline'
+
+    if (useInlineDirectly) {
+      const budget = computeDiskContextCharBudget(
+        this.resolveMemberContextWindow(params.reviewer.selection),
+        14000
+      )
+      const diskContext =
+        this.collectTargetedInlineFallback(
+          params.projectRoot,
+          params.primaryRelPaths,
+          params.artifactStage,
+          budget
+        ) || params.fallbackInlineText || ''
+      const prompt = this.buildRoleReviewPromptLocal({
+        reviewMode: params.reviewMode,
+        round: params.round,
+        artifactStage: params.artifactStage,
+        title: params.title,
+        mode: params.mode,
+        subTemplate: params.subTemplate,
+        draftRelPath,
+        diskFilesContext: diskContext,
+        chapterDirective: params.chapterDirective,
+        attempt: params.attempt
+      })
+      return this.invokeMember({
+        session: params.session,
+        member: params.reviewer,
+        systemPrompt: prompt.systemPrompt,
+        userPrompt: prompt.userPrompt,
+        readOnlyTools: true,
+        taskTitle: params.taskTitle,
+        onStreamEvent: params.onStreamEvent
+      })
+    }
+
+    const { manifestText } = this.collectDiskMarkdownManifest(params.projectRoot, {
+      primaryRelPaths: params.primaryRelPaths,
+      stage: params.artifactStage,
+      mode: params.mode
+    })
+
+    const diskPathPrompt = this.buildRoleReviewPromptLocal({
+      reviewMode: params.reviewMode,
+      round: params.round,
+      artifactStage: params.artifactStage,
+      title: params.title,
+      mode: params.mode,
+      subTemplate: params.subTemplate,
+      draftRelPath,
+      diskManifest: manifestText,
+      chapterDirective: params.chapterDirective,
+      attempt: params.attempt
+    })
+
+    const firstRes = await this.invokeMember({
+      session: params.session,
+      member: params.reviewer,
+      systemPrompt: diskPathPrompt.systemPrompt,
+      userPrompt: diskPathPrompt.userPrompt,
+      readOnlyTools: true,
+      taskTitle: params.taskTitle,
+      onStreamEvent: params.onStreamEvent
+    })
+
+    if (!this.responseIndicatesMissingDiskAccess(firstRes.fullText, firstRes.toolLogs)) {
+      return firstRes
+    }
+
+    // Automatic targeted inline fallback for endpoints/models without file-read tool support
+    const budget = computeDiskContextCharBudget(
+      this.resolveMemberContextWindow(params.reviewer.selection),
+      14000
+    )
+    const fallbackContext =
+      this.collectTargetedInlineFallback(
+        params.projectRoot,
+        params.primaryRelPaths,
+        params.artifactStage,
+        budget
+      ) || params.fallbackInlineText || ''
+    const inlinePrompt = this.buildRoleReviewPromptLocal({
+      reviewMode: params.reviewMode,
+      round: params.round,
+      artifactStage: params.artifactStage,
+      title: params.title,
+      mode: params.mode,
+      subTemplate: params.subTemplate,
+      draftRelPath,
+      diskFilesContext: fallbackContext,
+      chapterDirective: params.chapterDirective,
+      attempt: params.attempt
+    })
+    return this.invokeMember({
+      session: params.session,
+      member: params.reviewer,
+      systemPrompt: inlinePrompt.systemPrompt,
+      userPrompt: inlinePrompt.userPrompt,
+      readOnlyTools: true,
+      taskTitle: `${params.taskTitle}（内联回退）`,
+      onStreamEvent: params.onStreamEvent
+    })
+  }
+
   private buildRoleReviewPromptLocal(params: {
     reviewMode: ReviewMode
     round: 'self' | 1 | 2
@@ -2064,15 +2510,13 @@ export class InsGroupEngine {
     mode: CreationMode
     subTemplate?: SubTemplateId
     draftRelPath: string
-    diskFilesContext: string
+    diskFilesContext?: string
+    diskManifest?: string
     chapterDirective?: string
     attempt?: number
   }): { systemPrompt: string; userPrompt: string } {
-    const standards: { filePath?: string; content: string } =
-      this.loadReviewStandardsFn?.(params.mode, params.subTemplate) ?? {
-        content: FALLBACK_REVIEW_STANDARDS_MD
-      }
     const stage = params.artifactStage ?? 'draft'
+    const standards = this.resolveStageReviewStandards(stage, params.mode, params.subTemplate)
     const roundNum = params.attempt ?? 1
     let openingSystem = ''
     let focusInstruction = ''
@@ -2081,19 +2525,19 @@ export class InsGroupEngine {
       if (params.reviewMode === 'single' || params.round === 1) {
         openingSystem =
           params.reviewMode === 'single'
-            ? `你是墨枢独立【世界观审查编辑】（单独审查 · 第 ${roundNum} 轮）。请优先对照项目磁盘中的 \`规划/plan.md\` 与 \`规划/worldplan.md\` / \`设定/世界观/00_核心规则.md\` 做出客观裁决。`
-            : `你是墨枢【世界观一审硬核规则审查员】（高级双审一审 · 第 ${roundNum} 轮）。请严格核查世界观规则逻辑与设定闭环。`
+            ? `你是墨枢独立【世界观审查编辑】（单独审查 · 第 ${roundNum} 轮）。请直接读取项目磁盘中的 \`规划/plan.md\` 与 \`规划/worldplan.md\` / \`设定/世界观/00_核心规则.md\` 做出客观裁决。`
+            : `你是墨枢【世界观一审硬核规则审查员】（高级双审一审 · 第 ${roundNum} 轮）。请直接读取磁盘世界观文档，严格核查规则逻辑与设定闭环。`
         focusInstruction = [
-          '请重点审查世界观设定产物的以下指标：',
+          '请严格对照系统提示中的《世界观统一审计标准》审查世界观设定产物：',
           '- 核心规则、力量/代价边界与社会运行逻辑是否自洽闭环，无前后矛盾；',
           '- 核心势力、场景锚点与资产设定是否完整，能否支撑后续大纲展开与全书体量；',
           '- **严格检查职责边界**：世界观文件中不得越界夹杂分章剧情大纲、完整小说正文或剧本对白，若发现越界代写请判 REVISE 打回清理；',
           '- 注：本环节仅审核世界观设定本身，请勿使用正文文风或单章字数标准苛责设定稿。'
         ].join('\n')
       } else {
-        openingSystem = `你是墨枢【世界观二审质感终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本世界观已通过一审逻辑核查，请评估其创意辨识度、戏剧冲突张力与可写性。`
+        openingSystem = `你是墨枢【世界观二审质感终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本世界观已通过一审逻辑核查，请直接通读磁盘设定稿并评估其创意辨识度、戏剧冲突张力与可写性。`
         focusInstruction = [
-          '请在确保一审规则闭环的前提下，重点复核：',
+          '请在确保一审规则闭环的前提下，对照《世界观统一审计标准》重点复核：',
           '- 设定是否具备足够戏剧冲突源、成长代价与视觉/氛围锚点；',
           '- 设定条款是否清晰易查、无冗余废话，便于下游大纲工程师与作者直接调用。'
         ].join('\n')
@@ -2102,18 +2546,18 @@ export class InsGroupEngine {
       if (params.reviewMode === 'single' || params.round === 1) {
         openingSystem =
           params.reviewMode === 'single'
-            ? `你是墨枢独立【大纲审查编辑】（单独审查 · 第 ${roundNum} 轮）。请优先对照 \`规划/plan.md\`、\`规划/worldplan.md\` 与 \`规划/outlineplan.md\` 审核大纲结构与遵循度。`
-            : `你是墨枢【大纲一审结构与因果审查员】（高级双审一审 · 第 ${roundNum} 轮）。请严格核查大纲与世界观、企划要求的一致性。`
+            ? `你是墨枢独立【大纲审查编辑】（单独审查 · 第 ${roundNum} 轮）。请直接读取磁盘上的 \`规划/plan.md\`、\`规划/worldplan.md\` 与 \`规划/outlineplan.md\` 审核大纲结构与遵循度。`
+            : `你是墨枢【大纲一审结构与因果审查员】（高级双审一审 · 第 ${roundNum} 轮）。请直接读取磁盘大纲与世界观文件，严格核查结构与一致性。`
         focusInstruction = [
-          '请重点审查大纲蓝图产物的以下指标：',
+          '请严格对照系统提示中的《大纲统一审计标准》审查大纲蓝图产物：',
           '- 是否 100% 遵循已落盘的 `规划/worldplan.md` 硬规则，无吃书、设定冲突或因果跳跃；',
           '- 章节/分集数量规划、单章体量分配与重点首期批次的卡点/钩子设计是否完整清晰；',
           '- **严格检查职责边界**：大纲中不得越界代写大段完整正文或剧本对白稿，若越界请判 REVISE。'
         ].join('\n')
       } else {
-        openingSystem = `你是墨枢【大纲二审节奏与期待感主编】（高级双审终审 · 第 ${roundNum} 轮）。请评估大纲的推进张力、反转密度与下游可写性。`
+        openingSystem = `你是墨枢【大纲二审节奏与期待感主编】（高级双审终审 · 第 ${roundNum} 轮）。请直接通读磁盘大纲，评估推进张力、反转密度与下游可写性。`
         focusInstruction = [
-          '请在确保一审遵循世界观与篇幅分配的前提下，重点复核：',
+          '请在确保一审遵循世界观与篇幅分配的前提下，对照《大纲统一审计标准》重点复核：',
           '- 黄金开篇前三章/前几集是否抓人，冲突升级是否有台阶与爽点回报；',
           '- 每一章的目标与章末钩子是否足够明确，便于作者顺利接手落笔。'
         ].join('\n')
@@ -2121,14 +2565,14 @@ export class InsGroupEngine {
     } else if (params.round === 'self') {
       openingSystem = `你是《${params.title}》的作者，现在请切换为【冷静抽离的自审校准视角】，优先核查已落盘的磁盘 Markdown 文件 \`${params.draftRelPath}\`。`
       focusInstruction =
-        '请对照下方统一审查规范逐项自检（重点看逻辑漏洞、错字病句、篇幅达标度、剧情推进力与是否跑偏大纲/世界观）。'
+        '请对照系统提示中的《统一审查规范》逐项自检（重点看逻辑漏洞、错字病句、篇幅达标度、剧情推进力与是否跑偏大纲/世界观）。'
     } else if (params.reviewMode === 'single' || params.round === 1) {
       openingSystem =
         params.reviewMode === 'single'
-          ? `你是墨枢独立【全维度审查编辑】（单独审查 · 第 ${roundNum} 轮），由作者直接 @ 你前来审核。请优先读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
-          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审 · 第 ${roundNum} 轮），由作者直接 @ 你审核。请优先依据项目磁盘上的 .md 原文件严格核查。`
+          ? `你是墨枢独立【全维度审查编辑】（单独审查 · 第 ${roundNum} 轮），由作者直接 @ 你前来审核。请直接读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
+          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审 · 第 ${roundNum} 轮），由作者直接 @ 你审核。请直接读取项目磁盘上的 .md 原文件严格核查。`
       focusInstruction = [
-        '请严格按照《统一审查规范》核查全部 7 项指标，尤其重点卡关：',
+        '请严格按照系统提示中的《统一审查规范》核查全部 7 项指标，尤其重点卡关：',
         '- 逻辑性与时间线/信息差漏洞；',
         '- 病句（主语残缺/翻译腔）与错别字/标点规范；',
         '- 篇幅控制与章节分配执行度；',
@@ -2138,34 +2582,43 @@ export class InsGroupEngine {
           : '- 剧情推进节奏与章节末尾钩子/推力。'
       ].join('\n')
     } else {
-      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本稿已通过一审基础逻辑与规范检查，请优先通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
+      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本稿已通过一审基础逻辑与规范检查，请直接通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
       focusInstruction = [
-        '请在确保一审已对齐大纲与世界观的前提下，重点复核：',
+        '请在确保一审已对齐大纲与世界观的前提下，对照系统提示中的《统一审查规范》重点复核：',
         '- 文风定调与文字流畅性（母语语感、去 AI 工业套话与空洞心理说明）；',
         '- 剧情推进节奏呼吸感与长短句节奏张力；',
         '- 篇幅含金量（排查局部注水或关键爽点一笔带过）与残留错病句。'
       ].join('\n')
     }
 
+    const stageStandardsLabel =
+      stage === 'world'
+        ? '世界观统一审计标准'
+        : stage === 'outline'
+          ? '大纲统一审计标准'
+          : '统一审查规范'
+    const standardsBlock = standards.filePath
+      ? `【${stageStandardsLabel}（${standards.filePath}）】\n${standards.content}`
+      : `【${stageStandardsLabel}】\n${standards.content}`
+
     const systemPrompt = [
       openingSystem,
       `当前作品：《${params.title}》（模式：${params.mode}）`,
-      '输出格式硬要求：必须在回答最开头输出可解析 JSON 块：',
+      '输出格式硬要求：必须在回答最开头输出可解析 JSON 块（以 verdict 字段为主，兼容 status；凡存在任一 S0/S1 问题必须判 REVISE，仅含 S2/S3 建议可判 PASS）：',
       '```json',
-      '{"verdict": "PASS" | "REVISE", "summary": "一句话总结审核结论", "issues": ["具体位置与修改要求1", "具体位置与修改要求2"]}',
+      '{"verdict": "PASS" | "REVISE", "summary": "一句话总结审核结论", "issues": ["[严重度·文件位置] 具体修改要求1", "[严重度·文件位置] 具体修改要求2"]}',
       '```',
-      `若需要打回返修，issues 中务必指出具体修改锚点与可执行方向，便于直接退回对应成员修订。`
+      `若需要打回返修，issues 中务必指出具体文件名、段落锚点与可执行修改方向，便于直接退回对应成员修订。`,
+      '',
+      standardsBlock
     ].join('\n')
 
     const userPrompt = [
       focusInstruction,
       params.chapterDirective ? `\n【本阶段规模与结构约束】\n${params.chapterDirective}` : '',
-      stage === 'draft'
-        ? standards.filePath
-          ? `\n【统一审查规范（${standards.filePath}）】\n${standards.content}`
-          : `\n【统一审查规范（review-standards.md）】\n${standards.content}`
-        : '',
-      `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext}`
+      params.diskManifest
+        ? `\n【待审目标目录与磁盘 .md 文件清单（请直接读取磁盘文件原文审查）】\n${params.diskManifest}`
+        : `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext ?? ''}`
     ]
       .filter(Boolean)
       .join('\n')
@@ -3818,30 +4271,21 @@ export class InsGroupEngine {
             currentReviewTask.title
           )
 
-          const diskBudget = computeDiskContextCharBudget(
-            this.resolveMemberContextWindow(tier.reviewer.selection),
-            14000
-          )
-          const diskContext =
-            this.collectDiskMarkdownContext(projectRoot, diskBudget) || currentText
-          const rPrompt = this.buildRoleReviewPromptLocal({
+          const stagePrimaryPaths = [rp.planRelPath, ...(rp.primaryRelPath ? [rp.primaryRelPath] : [])]
+          const rRes = await this.invokeReviewerWithDiskHandoff({
+            session,
+            reviewer: tier.reviewer,
             reviewMode,
             round: tier.round,
             artifactStage: rp.artifactStage,
             title,
             mode,
             subTemplate,
-            draftRelPath: rp.planRelPath,
-            diskFilesContext: diskContext,
+            projectRoot,
+            primaryRelPaths: stagePrimaryPaths,
+            fallbackInlineText: currentText,
             chapterDirective: rp.stageDirective,
-            attempt: attempt + 1
-          })
-
-          const rRes = await this.invokeMember({
-            session,
-            member: tier.reviewer,
-            systemPrompt: rPrompt.systemPrompt,
-            userPrompt: rPrompt.userPrompt,
+            attempt: attempt + 1,
             taskTitle: `${rp.stageLabel}${tierLabel}第 ${attempt + 1} 轮`,
             onStreamEvent: cfg.onStreamEvent
           })
@@ -4551,29 +4995,20 @@ export class InsGroupEngine {
           currentReview1Task.title
         )
 
-        const r1DiskBudget = computeDiskContextCharBudget(
-          this.resolveMemberContextWindow(reviewer1.selection),
-          14000
-        )
-        const diskContext =
-          this.collectDiskMarkdownContext(projectRoot, r1DiskBudget) || currentDraft
-        const r1Prompt = this.buildRoleReviewPromptLocal({
+        const r1Res = await this.invokeReviewerWithDiskHandoff({
+          session,
+          reviewer: reviewer1,
           reviewMode,
           round: 1,
+          artifactStage: 'draft',
           title,
           mode,
           subTemplate,
-          draftRelPath,
-          diskFilesContext: diskContext,
+          projectRoot,
+          primaryRelPaths: [draftRelPath],
+          fallbackInlineText: currentDraft,
           chapterDirective: chapterDeliveryDirective,
-          attempt: attempt + 1
-        })
-
-        const r1Res = await this.invokeMember({
-          session,
-          member: reviewer1,
-          systemPrompt: r1Prompt.systemPrompt,
-          userPrompt: r1Prompt.userPrompt,
+          attempt: attempt + 1,
           taskTitle: `一审第 ${attempt + 1} 轮`,
           onStreamEvent: cfg.onStreamEvent
         })
@@ -4725,29 +5160,20 @@ export class InsGroupEngine {
           currentReview2Task.title
         )
 
-        const r2DiskBudget = computeDiskContextCharBudget(
-          this.resolveMemberContextWindow(reviewer2.selection),
-          14000
-        )
-        const diskContext =
-          this.collectDiskMarkdownContext(projectRoot, r2DiskBudget) || currentDraft
-        const r2Prompt = this.buildRoleReviewPromptLocal({
+        const r2Res = await this.invokeReviewerWithDiskHandoff({
+          session,
+          reviewer: reviewer2,
           reviewMode,
           round: 2,
+          artifactStage: 'draft',
           title,
           mode,
           subTemplate,
-          draftRelPath,
-          diskFilesContext: diskContext,
+          projectRoot,
+          primaryRelPaths: [draftRelPath],
+          fallbackInlineText: currentDraft,
           chapterDirective: chapterDeliveryDirective,
-          attempt: attempt + 1
-        })
-
-        const r2Res = await this.invokeMember({
-          session,
-          member: reviewer2,
-          systemPrompt: r2Prompt.systemPrompt,
-          userPrompt: r2Prompt.userPrompt,
+          attempt: attempt + 1,
           taskTitle: `二审第 ${attempt + 1} 轮`,
           onStreamEvent: cfg.onStreamEvent
         })
@@ -4889,9 +5315,16 @@ export class InsGroupEngine {
     syncLiveStep(deliveryTask.id, { status: 'in_progress', startedAt: delivStart }, deliveryTask.title)
     const deliveredFiles = Array.from(changedFiles)
     const primaryArtifact = deliveredFiles[deliveredFiles.length - 1] || draftRelPath
+    const docxDeliverable = await this.generateDeliverableDocx({
+      projectRoot,
+      title,
+      mode,
+      deliveredFiles
+    })
     const summaryText = [
       `《${title}》本轮协同创作已交付：`,
       `- 产物路径：\`${primaryArtifact}\`${runWriter ? `（约 ${currentDraft.replace(/\s+/g, '').length} 字）` : ''}`,
+      ...(docxDeliverable ? [`- 成稿文档：\`${docxDeliverable.fileName}\`（点击下方卡片可直接用默认软件查看，右下角标支持复制文件与另存为）`] : []),
       `- 篇幅与交付规划：${allocationSummary.label}`,
       reviewLogs.length
         ? `- 审查轨迹：\n  ${reviewLogs.join('\n  ')}`
@@ -4919,6 +5352,7 @@ export class InsGroupEngine {
       role: 'assistant',
       kind: 'text',
       content: summaryText,
+      ...(docxDeliverable ? { docxDeliverable } : {}),
       ...(workflowThinkingParts.length > 0 ? { thinking: workflowThinkingParts.join('\n\n') } : {}),
       ...(workflowToolLogs.length > 0 ? { toolLogs: workflowToolLogs } : {}),
       workflowSteps: persistedSteps,
@@ -5032,7 +5466,7 @@ export class InsGroupEngine {
           failedMemberRole: targetMember.role,
           failedMemberName: targetMember.displayName,
           failedStage: currentStage,
-          anomalyKind: anomaly?.kind ?? 'thinking-overflow',
+          anomalyKind: anomaly?.kind ?? 'thinking-loop',
           reason: err.message,
           attemptedReasoningLevels: err.attemptedReasoningLevels ?? [targetMember.selection.reasoning],
           currentSelection: { ...targetMember.selection },

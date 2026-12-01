@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } from 'electron'
+import { execFile } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -15,6 +16,7 @@ import type {
   ChatToolLogItem,
   CreationIntent,
   CreationMode,
+  DocxDeliverablePayload,
   ExportFormat,
   ExportScope,
   ImageMediaType,
@@ -40,7 +42,11 @@ import { ContextAssembler } from './orchestrator/context-assembler'
 import { ProjectManager } from './workspace/project-manager'
 import { ImporterService } from './workspace/importer'
 import { PythonRunner } from './workspace/python-runner'
-import { exportProjectEnhanced, inspectProjectExportAvailability } from './workspace/project-export'
+import {
+  exportProjectEnhanced,
+  inspectProjectExportAvailability,
+  scanExportableAssets
+} from './workspace/project-export'
 import { AgentDiscoveryService } from './bridge/discovery'
 import { CliSubprocessRunner } from './bridge/cli-adapters'
 import { AcpBridgeRunner } from './bridge/acp-adapter'
@@ -148,7 +154,80 @@ export class StudioRuntime {
       kernel: this.cordisKernel,
       loadReviewStandards: (mode, subTemplate) =>
         this.skillLoader.loadReviewStandardsMarkdown(mode, subTemplate),
-      runAgent: async ({ sessionId, member, selection, systemPrompt, userPrompt, imageAttachments, pureDialogue, webSearchEnabled, projectRoot, signal, onEvent }) => {
+      loadStageReviewStandards: (stage, mode, subTemplate) =>
+        this.skillLoader.loadStageReviewStandardsMarkdown(stage, mode, subTemplate),
+      exportDeliverableDocx: async ({ projectRoot, title, mode, deliveredFiles }) => {
+        try {
+          const assets = scanExportableAssets(projectRoot)
+          const proseAssets = assets.filter((f) => f.category === 'prose')
+          let outPath: string | undefined
+          let chapterCount = 0
+          let wordCount = 0
+
+          if (proseAssets.length > 0) {
+            const exported = await this.pythonRunner.exportProject({
+              projectRoot,
+              title,
+              mode,
+              format: 'docx'
+            })
+            outPath = exported.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
+            chapterCount = proseAssets.length
+            wordCount = proseAssets.reduce((sum, item) => {
+              try {
+                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
+              } catch {
+                return sum
+              }
+            }, 0)
+          }
+
+          if (!outPath) {
+            const category: 'world' | 'outline' | 'prose' =
+              proseAssets.length > 0
+                ? 'prose'
+                : assets.some((f) => f.category === 'outline')
+                  ? 'outline'
+                  : 'world'
+            const matched = assets.filter((f) => f.category === category)
+            const relPaths = matched.length > 0 ? matched.map((f) => f.relPath) : deliveredFiles
+            if (relPaths.length === 0) return null
+            const res = await this.pythonRunner.exportSelectedAssets({
+              projectRoot,
+              title,
+              category,
+              relPaths,
+              mergeMode: 'merged'
+            })
+            outPath = res.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
+            chapterCount = relPaths.length
+            wordCount = matched.reduce((sum, item) => {
+              try {
+                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
+              } catch {
+                return sum
+              }
+            }, 0)
+          }
+
+          if (!outPath || !fs.existsSync(outPath)) return null
+          const stat = fs.statSync(outPath)
+          const payload: DocxDeliverablePayload = {
+            filePath: outPath,
+            fileName: path.basename(outPath),
+            title,
+            projectRoot,
+            sizeBytes: stat.size,
+            wordCount,
+            chapterCount,
+            createdAt: Date.now()
+          }
+          return payload
+        } catch {
+          return null
+        }
+      },
+      runAgent: async ({ sessionId, member, selection, systemPrompt, userPrompt, imageAttachments, pureDialogue, readOnlyTools, webSearchEnabled, projectRoot, signal, onEvent }) => {
         const requestId = `dsh_${crypto.randomBytes(4).toString('hex')}`
         let capturedTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
         let exactTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
@@ -197,6 +276,7 @@ export class StudioRuntime {
           userPrompt,
           imageAttachments,
           pureDialogue,
+          readOnlyTools,
           webSearchEnabled,
           projectRoot: effectiveProjectRoot,
           permissionMode: 'diff-review',
@@ -275,6 +355,7 @@ export class StudioRuntime {
     userPrompt: string
     imageAttachments?: ChatImageAttachment[]
     pureDialogue?: boolean
+    readOnlyTools?: boolean
     webSearchEnabled?: boolean
     projectRoot: string
     targetRelPath?: string
@@ -348,36 +429,119 @@ export class StudioRuntime {
     })
   }
 
+  private buildReviewDiskManifest(projectRoot: string, targetRelPaths: string[], targetDirLabel?: string): string {
+    const absRoot = path.resolve(projectRoot)
+    const assets = scanExportableAssets(absRoot)
+    const normalizedTargets = Array.from(
+      new Set(targetRelPaths.map((p) => p.replace(/\\/g, '/').trim()).filter(Boolean))
+    )
+    const targetSet = new Set(normalizedTargets)
+
+    const lines: string[] = [
+      `- 作品根目录：\`${absRoot}\``,
+      ...(targetDirLabel ? [`- 待审目标目录：\`${targetDirLabel}\``] : []),
+      '- 本轮优先待审 `.md` 文件（请直接使用文件读取工具 `read_project_file` / `Read` 完整读取）：'
+    ]
+    if (normalizedTargets.length > 0) {
+      normalizedTargets.forEach((rel, idx) => {
+        const abs = path.resolve(absRoot, rel)
+        let chars = 0
+        try {
+          chars = fs.readFileSync(abs, 'utf8').replace(/\s+/g, '').length
+        } catch {
+          chars = 0
+        }
+        lines.push(`  ${idx + 1}. \`${rel}\`（${chars > 0 ? `约 ${chars.toLocaleString()} 字｜` : ''}路径：\`${abs}\`）`)
+      })
+    }
+
+    const refs = assets.filter((a) => !targetSet.has(a.relPath))
+    if (refs.length > 0) {
+      const grouped = new Map<string, string[]>()
+      for (const item of refs) {
+        const label =
+          item.category === 'world'
+            ? '世界观与设定'
+            : item.category === 'outline'
+              ? '大纲与细纲'
+              : item.category === 'prose'
+                ? '其他章节/剧本'
+                : '台账与声口卡'
+        const arr = grouped.get(label) ?? []
+        arr.push(`\`${item.relPath}\``)
+        grouped.set(label, arr)
+      }
+      lines.push('- 同工程可按需读取的参考文件：')
+      for (const [label, arr] of grouped.entries()) {
+        lines.push(`  - 【${label}】${arr.slice(0, 14).join('、')}${arr.length > 14 ? ` 等共 ${arr.length} 份` : ''}`)
+      }
+    }
+    return lines.join('\n')
+  }
+
   private async runReviewPass(params: {
     round: 1 | 2
     mode: CreationMode
+    subTemplate?: SubTemplateId
     title: string
-    draftText: string
-    referenceContext: string
+    draftText?: string
+    referenceContext?: string
+    diskManifest?: string
     projectRoot: string
     selection: AgentSelection
     signal?: AbortSignal
   }) {
-    const sys =
+    const standards = this.skillLoader.loadReviewStandardsMarkdown(params.mode, params.subTemplate)
+    const sys = [
       params.round === 1
-        ? '你是严谨的文学与短剧一审编辑，只依据设定与稿件事实客观判定。'
-        : '你是资深二审主编，换用全新视角复核文风声口、去 AI 味、对白张力与阅读呼吸感。'
-    const res = await this.executeAgentTurn({
-      requestId: `rev_${Date.now()}_${params.round}`,
-      selection: params.selection,
-      systemPrompt: sys,
-      userPrompt: this.composer.composeReviewPrompt({
-        round: params.round,
-        mode: params.mode,
-        title: params.title,
-        draftText: params.draftText,
-        referenceContext: params.referenceContext
-      }),
-      projectRoot: params.projectRoot,
-      permissionMode: 'diff-review',
-      signal: params.signal,
-      onEvent: () => {}
-    })
+        ? '你是严谨的文学与短剧一审编辑，必须严格依据《统一审查规范》与项目磁盘上的实存 .md 文件客观判定。'
+        : '你是资深二审主编，必须严格依据《统一审查规范》并换用全新视角复核文风声口、去 AI 味、对白张力与阅读呼吸感。',
+      '',
+      standards.filePath
+        ? `【统一审查规范（${standards.filePath}）】`
+        : '【统一审查规范（review-standards.md）】',
+      standards.content
+    ].join('\n')
+
+    const runOnce = async (useInline: boolean) =>
+      this.executeAgentTurn({
+        requestId: `rev_${Date.now()}_${params.round}_${useInline ? 'inl' : 'path'}`,
+        selection: params.selection,
+        systemPrompt: sys,
+        userPrompt: this.composer.composeReviewPrompt({
+          round: params.round,
+          mode: params.mode,
+          subTemplate: params.subTemplate,
+          title: params.title,
+          reviewStandardsMd: '（详见系统提示中的完整《统一审查规范》）',
+          ...(useInline || !params.diskManifest
+            ? {
+                draftText: params.draftText ?? '',
+                referenceContext: params.referenceContext ?? ''
+              }
+            : {
+                diskManifest: params.diskManifest
+              })
+        }),
+        projectRoot: params.projectRoot,
+        readOnlyTools: true,
+        permissionMode: 'diff-review',
+        signal: params.signal,
+        onEvent: () => {}
+      })
+
+    let res = await runOnce(false)
+    const noToolsUsed = !res.toolLogs || res.toolLogs.length === 0
+    if (
+      params.diskManifest &&
+      params.draftText &&
+      noToolsUsed &&
+      /无法(?:直接)?(?:读取|访问|打开|查看).{0,14}(?:本地|磁盘|文件|目录)|请(?:直接)?(?:粘贴|提供|发送|附上).{0,14}(?:正文|原文|文件内容|待审稿件)|没有(?:提供|附上|包含).{0,12}(?:正文|稿件|文件内容)|cannot\s+(?:read|access)\s+(?:local\s+)?files/i.test(
+        res.fullText || ''
+      )
+    ) {
+      res = await runOnce(true)
+    }
     return parseReviewOutput(res.fullText)
   }
 
@@ -455,6 +619,137 @@ export class StudioRuntime {
       this.projectManager.createFile(projectRoot, relPath, initial)
     )
     ipcMain.handle('projects:openFolder', (_, targetPath: string) => shell.openPath(targetPath))
+
+    // Native OS file actions for delivered documents (.docx etc.)
+    ipcMain.handle('files:openWithDefault', async (_, filePath: string) => {
+      try {
+        const resolved = path.resolve(filePath || '')
+        if (!filePath || !fs.existsSync(resolved)) {
+          return { ok: false, error: '文件不存在或已被移动，请先重新导出' }
+        }
+        const errMsg = await shell.openPath(resolved)
+        if (errMsg) {
+          return { ok: false, error: errMsg }
+        }
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+    ipcMain.handle('files:copyFileToClipboard', async (_, filePath: string) => {
+      try {
+        const resolved = path.resolve(filePath || '')
+        if (!filePath || !fs.existsSync(resolved)) {
+          return { ok: false, error: '文件不存在或已被移动' }
+        }
+        if (process.platform === 'win32') {
+          const copiedViaPs = await new Promise<boolean>((resolve) => {
+            execFile(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-STA',
+                '-Command',
+                'Set-Clipboard -LiteralPath $env:INKNEXUS_CLIP_FILE'
+              ],
+              {
+                env: { ...process.env, INKNEXUS_CLIP_FILE: resolved },
+                windowsHide: true,
+                timeout: 6000
+              },
+              (err) => resolve(!err)
+            )
+          })
+          if (copiedViaPs) {
+            return { ok: true, mode: 'file' as const }
+          }
+          try {
+            clipboard.writeBuffer('FileNameW', Buffer.from(`${resolved}\0`, 'utf16le'))
+            return { ok: true, mode: 'file' as const }
+          } catch {
+            clipboard.writeText(resolved)
+            return { ok: true, mode: 'path' as const }
+          }
+        }
+        if (process.platform === 'darwin') {
+          const copiedMac = await new Promise<boolean>((resolve) => {
+            execFile(
+              'osascript',
+              ['-e', 'on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run', resolved],
+              { timeout: 5000 },
+              (err) => resolve(!err)
+            )
+          })
+          if (copiedMac) return { ok: true, mode: 'file' as const }
+        }
+        clipboard.writeText(resolved)
+        return { ok: true, mode: 'path' as const }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+    ipcMain.handle('files:saveFileAs', async (_, filePath: string, suggestedName?: string) => {
+      try {
+        const resolved = path.resolve(filePath || '')
+        if (!filePath || !fs.existsSync(resolved)) {
+          return { ok: false, error: '源文件不存在或已被移动' }
+        }
+        const defaultName = (suggestedName || path.basename(resolved)).replace(/[\\/:*?"<>|]/g, '_')
+        const cfg = this.store.getConfig()
+        const baseDir = [cfg.lastExportDir, path.dirname(resolved), app.getPath('documents')].find(
+          (d) => typeof d === 'string' && d.trim().length > 0 && fs.existsSync(d)
+        )
+        const ext = path.extname(defaultName).replace(/^\./, '').toLowerCase() || 'docx'
+        const res = await dialog.showSaveDialog({
+          title: '文档另存为',
+          defaultPath: baseDir ? path.join(baseDir, defaultName) : defaultName,
+          filters:
+            ext === 'docx'
+              ? [
+                  { name: 'Word 文档 (*.docx)', extensions: ['docx'] },
+                  { name: '所有文件', extensions: ['*'] }
+                ]
+              : [{ name: '所有文件', extensions: ['*'] }]
+        })
+        if (res.canceled || !res.filePath) {
+          return { ok: false, canceled: true }
+        }
+        fs.mkdirSync(path.dirname(res.filePath), { recursive: true })
+        fs.copyFileSync(resolved, res.filePath)
+        this.store.saveConfig({ lastExportDir: path.dirname(res.filePath) })
+        return { ok: true, savedPath: res.filePath }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+    ipcMain.handle('files:showInFolder', async (_, filePath: string) => {
+      try {
+        const resolved = path.resolve(filePath || '')
+        if (!filePath) return { ok: false, error: '无效路径' }
+        if (fs.existsSync(resolved)) {
+          shell.showItemInFolder(resolved)
+          return { ok: true }
+        }
+        const parent = path.dirname(resolved)
+        if (fs.existsSync(parent)) {
+          await shell.openPath(parent)
+          return { ok: true }
+        }
+        return { ok: false, error: '文件与所在目录均不存在' }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+    ipcMain.handle('files:copyPath', (_, filePath: string) => {
+      try {
+        if (!filePath) return { ok: false, error: '无效路径' }
+        clipboard.writeText(path.resolve(filePath))
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    })
     ipcMain.handle(
       'projects:classify',
       (_, projectRoot: string, targetCategory: Exclude<ProjectCategory, 'unclassified'>) => {
@@ -1040,6 +1335,11 @@ export class StudioRuntime {
         const lint = await this.pythonRunner.runLintForFile(params.projectRoot, params.relPath, params.mode)
         const slices = this.contextAssembler.assemble(params.projectRoot, params.relPath, params.mode)
         const refCtx = this.contextAssembler.readEnabledSlices(slices)
+        const chapterManifest = this.buildReviewDiskManifest(
+          params.projectRoot,
+          [params.relPath],
+          path.dirname(params.relPath).replace(/\\/g, '/')
+        )
 
         const issues: ReviewHistoryEntry['issues'] = lint.issues.map((i) => ({
           severity: i.severity,
@@ -1051,22 +1351,16 @@ export class StudioRuntime {
         let overallVerdict: ReviewHistoryEntry['verdict'] = lint.status === 'fail' ? 'REVISE' : lint.status === 'warn' ? 'WARN' : 'PASS'
 
         if (params.reviewMode === 'self') {
-          const selfRes = await this.executeAgentTurn({
-            requestId: `ch_self_${Date.now()}`,
-            selection: params.selection,
-            systemPrompt: '你是本作的写作 Agent，请客观自审本章逻辑、正典与文风。',
-            userPrompt: this.composer.composeReviewPrompt({
-              round: 1,
-              mode: params.mode,
-              title: `${params.title} · ${params.relPath}`,
-              draftText: chapterText,
-              referenceContext: refCtx
-            }),
+          const p = await this.runReviewPass({
+            round: 1,
+            mode: params.mode,
+            title: `${params.title} · ${params.relPath}（自审）`,
+            draftText: chapterText,
+            referenceContext: refCtx,
+            diskManifest: chapterManifest,
             projectRoot: params.projectRoot,
-            permissionMode: 'diff-review',
-            onEvent: () => {}
+            selection: params.selection
           })
-          const p = parseReviewOutput(selfRes.fullText)
           reviewerNames.push(`${params.selection.backendId}（自审）`)
           summaries.push(stripAgentMarkupForDisplay(p.summary))
           for (const iss of p.issues) issues.push({ severity: p.verdict === 'REVISE' ? 'warn' : 'info', message: stripAgentMarkupForDisplay(iss) })
@@ -1078,6 +1372,7 @@ export class StudioRuntime {
             title: `${params.title} · ${params.relPath}`,
             draftText: chapterText,
             referenceContext: refCtx,
+            diskManifest: chapterManifest,
             projectRoot: params.projectRoot,
             selection: params.selection
           })
@@ -1093,6 +1388,7 @@ export class StudioRuntime {
               title: `${params.title} · ${params.relPath}`,
               draftText: chapterText,
               referenceContext: refCtx,
+              diskManifest: chapterManifest,
               projectRoot: params.projectRoot,
               selection: params.selection
             })
@@ -1150,6 +1446,11 @@ export class StudioRuntime {
 
         const slices = this.contextAssembler.assemble(params.projectRoot, undefined, params.mode)
         const refCtx = this.contextAssembler.readEnabledSlices(slices)
+        const fullBookManifest = this.buildReviewDiskManifest(
+          params.projectRoot,
+          files.map((f) => `${subFolder}/${f}`),
+          `${subFolder}/`
+        )
 
         const p1 = await this.runReviewPass({
           round: 1,
@@ -1157,6 +1458,7 @@ export class StudioRuntime {
           title: `${params.title}（全书共 ${files.length} 篇）`,
           draftText: combinedDigest || '（暂无已撰写正文章节）',
           referenceContext: refCtx,
+          diskManifest: fullBookManifest,
           projectRoot: params.projectRoot,
           selection: params.selection
         })
@@ -1176,6 +1478,7 @@ export class StudioRuntime {
             title: `${params.title}（全书声口与节奏终审）`,
             draftText: combinedDigest || '（暂无已撰写正文章节）',
             referenceContext: refCtx,
+            diskManifest: fullBookManifest,
             projectRoot: params.projectRoot,
             selection: params.selection
           })

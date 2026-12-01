@@ -14,6 +14,7 @@ export interface AgentExecutionRequest {
   userPrompt: string
   imageAttachments?: ChatImageAttachment[]
   pureDialogue?: boolean
+  readOnlyTools?: boolean
   webSearchEnabled?: boolean
   projectRoot: string
   targetRelPath?: string

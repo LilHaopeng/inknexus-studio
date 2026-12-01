@@ -250,11 +250,21 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
     expect(ROLE_DISPLAY_NAMES['world-architect']).toBe('世界观工程师')
     expect(ROLE_DISPLAY_NAMES['outline-architect']).toBe('大纲工程师')
 
-    const calls: Array<{ role: string; systemPrompt: string; userPrompt: string }> = []
+    const calls: Array<{
+      role: string
+      systemPrompt: string
+      userPrompt: string
+      readOnlyTools?: boolean
+    }> = []
     let outlineAskCount = 0
 
     const { engine } = createFixture(async (p) => {
-      calls.push({ role: p.member.role, systemPrompt: p.systemPrompt, userPrompt: p.userPrompt })
+      calls.push({
+        role: p.member.role,
+        systemPrompt: p.systemPrompt,
+        userPrompt: p.userPrompt,
+        readOnlyTools: p.readOnlyTools
+      })
       if (p.member.role === 'coordinator') {
         if (p.userPrompt.includes('继续写第2章')) {
           return '收到，立即安排作者撰写第 2 章并组织审查。\n<inknexus_dispatch>{"goal":"续写第2章核心冲突","needsWorldArchitect":false,"needsOutlineArchitect":false,"needsWriter":true,"needsReview":true}</inknexus_dispatch>'
@@ -310,9 +320,23 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
     const reviewerCalls = calls.filter((c) => c.role === 'reviewer1')
     expect(reviewerCalls).toHaveLength(3)
     const proseReviewerCall = reviewerCalls.at(-1)!
+    expect(proseReviewerCall.readOnlyTools).toBe(true)
     expect(proseReviewerCall.systemPrompt).toContain('单独审查')
-    expect(proseReviewerCall.userPrompt).toContain('统一审查规范')
-    expect(proseReviewerCall.userPrompt).toContain('DISK_MARKER_PROSE')
+    expect(proseReviewerCall.systemPrompt).toContain('统一审查规范')
+    // Disk-path review handoff: passes target directory & .md file path instead of copying full prose into chat prompt
+    expect(proseReviewerCall.userPrompt).toContain('待审目标目录与磁盘 .md 文件清单')
+    expect(proseReviewerCall.userPrompt).toContain('正文/')
+    expect(proseReviewerCall.userPrompt).toContain('正文/01_第一节_开篇.md')
+    expect(proseReviewerCall.userPrompt).not.toContain('DISK_MARKER_PROSE')
+
+    // Writing completion auto-delivers a valid .docx card in the final delivery message
+    const delivMsg = [...confirmed.messages].reverse().find((m) => m.docxDeliverable)
+    expect(delivMsg?.docxDeliverable).toBeTruthy()
+    expect(delivMsg?.docxDeliverable?.fileName).toMatch(/盐港暗潮.*\.docx$/)
+    expect(fs.existsSync(delivMsg!.docxDeliverable!.filePath)).toBe(true)
+    const docxBytes = fs.readFileSync(delivMsg!.docxDeliverable!.filePath)
+    expect(docxBytes.slice(0, 2).toString('ascii')).toBe('PK')
+    expect(delivMsg!.docxDeliverable!.wordCount).toBeGreaterThan(0)
 
     // World & outline prompts must stay scoped to their own stage without leaked chapter delivery commands
     const worldCall = calls.find((c) => c.role === 'world-architect')!
@@ -382,5 +406,65 @@ describe('Bundled Creative Skills Review Standards & Sync Cleanliness', () => {
       const content = fs.readFileSync(collab, 'utf8')
       expect(content).not.toMatch(leakPattern)
     }
+  })
+
+  it('falls back to targeted inline prose ONLY when a reviewer reports inability to read local disk files', async () => {
+    const reviewerPrompts: string[] = []
+    let reviewCalls = 0
+
+    const { engine } = createFixture(async (p) => {
+      if (p.member.role === 'coordinator') {
+        return '<inknexus_confirm_plan>{"title":"无工具回退验证","mode":"short-webnovel","subTemplate":"short-flash","reviewMode":"single","needsWorldArchitect":false,"needsOutlineArchitect":false}</inknexus_confirm_plan>'
+      }
+      if (p.member.role === 'writer') {
+        return '# 第一章 雨夜\n霓虹灯倒映在积水里，林砚翻开沾血的账簿。\nINLINE_FALLBACK_TOKEN'
+      }
+      if (p.member.role === 'reviewer1') {
+        reviewCalls += 1
+        reviewerPrompts.push(p.userPrompt)
+        if (reviewCalls === 1) {
+          return '抱歉，当前模型无法直接读取本地磁盘文件，请提供待审稿件内容。'
+        }
+        return '```json\n{"status":"PASS","summary":"逻辑闭环，无硬伤","blocking_issues":[]}\n```'
+      }
+      return 'OK'
+    })
+
+    const sess = engine.createSession({ creationParams: { mode: 'short-webnovel' } })
+    const t1 = await engine.runCoordinatorTurn({ sessionId: sess.id, userMessage: '开写短篇' })
+    const done = await engine.confirmPlanAndDispatch({
+      sessionId: sess.id,
+      confirmCardId: t1.confirmCard!.id,
+      overrides: { reviewMode: 'single' }
+    })
+
+    expect(reviewCalls).toBe(2)
+    expect(reviewerPrompts[0]).toContain('待审目标目录与磁盘 .md 文件清单')
+    expect(reviewerPrompts[0]).not.toContain('INLINE_FALLBACK_TOKEN')
+    expect(reviewerPrompts[1]).toContain('INLINE_FALLBACK_TOKEN')
+    expect(done.messages.some((m) => Boolean(m.docxDeliverable))).toBe(true)
+  })
+
+  it('loads unified stage review standards across world, outline, and draft & parses both verdict/status JSON schemas', async () => {
+    const loader = new SkillLoader()
+    const worldStd = loader.loadStageReviewStandardsMarkdown('world', 'long-novel', 'long-standard')
+    const outlineStd = loader.loadStageReviewStandardsMarkdown('outline', 'long-novel', 'long-standard')
+    const draftStd = loader.loadStageReviewStandardsMarkdown('draft', 'short-webnovel', 'short-flash')
+
+    expect(worldStd.content).toContain('S0')
+    expect(outlineStd.content).toContain('S0')
+    expect(draftStd.content).toContain('七大核心审查维度')
+
+    const { parseReviewOutput } = await import('@main/swarm/swarm-coordinator')
+    const stdJsonParsed = parseReviewOutput(
+      '```json\n{"status":"REVISE","summary":"存在时间线漏洞","blocking_issues":[{"severity":"S0","dimension":"1","file":"正文/第001章.md","location":"第3段","issue":"未卜先知","fix_instruction":"删去提前获知情报句"}]}\n```'
+    )
+    expect(stdJsonParsed.verdict).toBe('REVISE')
+    expect(stdJsonParsed.issues[0]).toContain('S0')
+    expect(stdJsonParsed.issues[0]).toContain('正文/第001章.md')
+    expect(stdJsonParsed.issues[0]).toContain('未卜先知')
+
+    const passWithNegation = parseReviewOutput('PASS\n全文逻辑通顺，无硬伤，不存在问题，可直接交付。')
+    expect(passWithNegation.verdict).toBe('PASS')
   })
 })

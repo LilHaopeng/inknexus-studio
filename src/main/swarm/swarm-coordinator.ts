@@ -17,23 +17,80 @@ export interface ReviewVerdictParsed {
   issues: string[]
 }
 
+function formatStructuredReviewIssue(item: unknown): string {
+  if (typeof item === 'string') return item.trim()
+  if (!item || typeof item !== 'object') return String(item ?? '').trim()
+  const obj = item as Record<string, unknown>
+  const sev = typeof obj.severity === 'string' ? obj.severity.trim() : ''
+  const dim = typeof obj.dimension === 'string' || typeof obj.dimension === 'number' ? `维度${obj.dimension}` : ''
+  const file = typeof obj.file === 'string' ? obj.file.trim() : ''
+  const loc = typeof obj.location === 'string' ? obj.location.trim() : ''
+  const quote = typeof obj.quote === 'string' ? obj.quote.trim() : ''
+  const issue =
+    typeof obj.issue === 'string'
+      ? obj.issue.trim()
+      : typeof obj.message === 'string'
+        ? obj.message.trim()
+        : ''
+  const fix =
+    typeof obj.fix_instruction === 'string'
+      ? obj.fix_instruction.trim()
+      : typeof obj.suggestion === 'string'
+        ? obj.suggestion.trim()
+        : ''
+
+  const tagParts = [sev, dim, [file, loc].filter(Boolean).join(' ')].filter(Boolean)
+  const prefix = tagParts.length > 0 ? `[${tagParts.join(' · ')}] ` : ''
+  const core = [
+    issue || JSON.stringify(obj),
+    quote ? `原文：「${quote.slice(0, 60)}」` : '',
+    fix ? `修改建议：${fix}` : ''
+  ]
+    .filter(Boolean)
+    .join('；')
+  return `${prefix}${core}`.trim()
+}
+
 export function parseReviewOutput(raw: string): ReviewVerdictParsed {
-  const jsonMatch = raw.match(/```json\s*([\s\S]*?)```/i) ?? raw.match(/(\{[\s\S]*?"verdict"[\s\S]*?\})/)
+  const jsonMatch =
+    raw.match(/```json\s*([\s\S]*?)```/i) ??
+    raw.match(/(\{[\s\S]*?"(?:verdict|status)"[\s\S]*?\})/)
   if (jsonMatch) {
     try {
-      const parsed = JSON.parse(jsonMatch[1]) as Partial<ReviewVerdictParsed>
-      if (parsed.verdict === 'PASS' || parsed.verdict === 'REVISE') {
+      const parsed = JSON.parse(jsonMatch[1]) as {
+        verdict?: string
+        status?: string
+        summary?: string
+        issues?: unknown[]
+        blocking_issues?: unknown[]
+      }
+      const rawVerdict = String(parsed.verdict ?? parsed.status ?? '')
+        .trim()
+        .toUpperCase()
+      if (rawVerdict === 'PASS' || rawVerdict === 'REVISE') {
+        const rawIssues = Array.isArray(parsed.issues) && parsed.issues.length > 0
+          ? parsed.issues
+          : Array.isArray(parsed.blocking_issues)
+            ? parsed.blocking_issues
+            : []
         return {
-          verdict: parsed.verdict,
-          summary: parsed.summary || (parsed.verdict === 'PASS' ? '审查通过' : '需要修订'),
-          issues: Array.isArray(parsed.issues) ? parsed.issues.map(String) : []
+          verdict: rawVerdict,
+          summary: parsed.summary || (rawVerdict === 'PASS' ? '审查通过' : '需要修订'),
+          issues: rawIssues.map(formatStructuredReviewIssue).filter(Boolean)
         }
       }
     } catch {
       // fall through
     }
   }
-  const looksReject = /REVISE|不通过|打回|存在问题|硬伤/.test(raw)
+  const normalizedHead = raw.trim().slice(0, 320)
+  const explicitPass = /^\s*(?:PASS|通过)\b/i.test(normalizedHead)
+  const looksReject =
+    !explicitPass &&
+    (/(?:^|\n|\s)REVISE\b/.test(normalizedHead) ||
+      /(?<![无没有未非不免])(?:不通过|打回|需返修|需要修订|存在(?:明显|严重)?(?:问题|硬伤|漏洞))/.test(
+        raw
+      ))
   return {
     verdict: looksReject ? 'REVISE' : 'PASS',
     summary: raw.trim().slice(0, 140) || '完成审阅',

@@ -121,7 +121,40 @@ export const FALLBACK_REVIEW_STANDARDS_MD = [
   '4. **篇幅控制**：核对总字数目标、章节数/单章字数分配落点，检查是否存在为凑字数而写的无效注水或压缩过度导致场景干瘪。',
   '5. **剧情推进节奏**：每章/每节须有实质剧情增量、冲突升级、悬念钩子或情绪反转；短篇与短剧须确保开篇迅速切入主冲突。',
   '6. **文风与文字流畅性**：核对是否贴合本篇声口定调，长短句呼吸自然，动作描写具体，人物对白有区分度、去 AI 工业套话。',
-  '7. **大纲与世界观遵循度**：严格对照已锁定设定集与分章细纲，未偏离核心规则、主线冲突与伏笔回收计划。'
+  '7. **大纲与世界观遵循度**：严格对照已锁定设定集与分章细纲，未偏离核心规则、主线冲突与伏笔回收计划。',
+  '',
+  '## 严重度定级与裁决门槛',
+  '- **S0 阻断 / S1 严重**：存在任一项必须判 `REVISE`；仅含少量 S2/S3 润色建议且核心维度扎实方可判 `PASS`。'
+].join('\n')
+
+export const FALLBACK_WORLD_AUDIT_STANDARDS_MD = [
+  '# 墨枢世界观阶段统一审计标准（World Audit Rubric）',
+  '',
+  '## 严重度定级与裁决门槛',
+  '- **S0 阻断**：正典冲突、硬规则不可共存、时间/资源逻辑不可能；存在任一项必须判 `REVISE`。',
+  '- **S1 严重**：万能无代价能力、制度无执行者、风险流断裂、核心冲突可轻易消失、或**越界代写分章大纲/完整正文**；存在任一项必须判 `REVISE`。',
+  '- **S2/S3**：局部细节可增强但不阻塞下游进入大纲，可判 `PASS` 并附带优化建议。',
+  '',
+  '## 核心审查维度',
+  '1. **规则一致性**：`hard / soft / open` 边界清晰，规则条件、代价、例外与反制稳定，无前后矛盾。',
+  '2. **因果与资源流**：稀缺资源、力量/技术代价、制度执行与社会日常后果闭环，无“无承担者的收益”。',
+  '3. **势力与冲突生产率**：核心势力有独立目标、资源与约束，能持续产出多条有代价的剧情冲突。',
+  '4. **职责边界与下游可用性**：条款清晰易查、匹配全书体量，且严格不含分章大纲或正文/对白切片。'
+].join('\n')
+
+export const FALLBACK_OUTLINE_AUDIT_STANDARDS_MD = [
+  '# 墨枢大纲阶段统一审计标准（Outline Audit Rubric）',
+  '',
+  '## 严重度定级与裁决门槛',
+  '- **S0 阻断**：违背已落盘世界观硬规则、终局无因果支撑、主目标缺失或关键事实无法共存；存在任一项必须判 `REVISE`。',
+  '- **S1 严重**：主线漂移、主角长期被动、因果断裂、角色信息越权、开篇窗口乏力、篇幅/章节分配缺失、或**越界代写大段完整正文/对白稿**；存在任一项必须判 `REVISE`。',
+  '- **S2/S3**：局部节奏微调或可选伏笔增强，不阻塞作者落笔时可判 `PASS`。',
+  '',
+  '## 核心审查维度',
+  '1. **世界观与正典遵循度**：100% 遵循已落盘 `规划/worldplan.md` 与 `设定/` 硬规则，无吃书或未登记豁免。',
+  '2. **因果链与推进力**：每章/每集通过删除测试（删后因果或关系真实断裂），冲突有升级台阶与合理代价。',
+  '3. **人物动机与反派立体度**：行动源自角色经历、底线与已知信息，反派有独立立场而非降智工具人。',
+  '4. **篇幅分配与钩子卡点**：总章节/单章体量分配与黄金开篇、章末卡点清晰可执行，严格不含完整正文代写。'
 ].join('\n')
 
 function sanitizeSkillId(raw: string): string {
@@ -456,6 +489,42 @@ export class SkillLoader {
     }
 
     return { content: FALLBACK_REVIEW_STANDARDS_MD }
+  }
+
+  loadStageReviewStandardsMarkdown(
+    stage: 'world' | 'outline' | 'draft',
+    mode: CreationMode,
+    subTemplate?: SubTemplateId
+  ): { filePath?: string; content: string } {
+    if (stage === 'draft') {
+      return this.loadReviewStandardsMarkdown(mode, subTemplate)
+    }
+
+    const skillId: SkillId = stage === 'world' ? 'story-world-architect' : 'story-outline-architect'
+    const fallback =
+      stage === 'world' ? FALLBACK_WORLD_AUDIT_STANDARDS_MD : FALLBACK_OUTLINE_AUDIT_STANDARDS_MD
+
+    const def = this.loadSkill(skillId)
+    const refCandidates = [
+      def?.references['audit-rubric.md'],
+      path.join(this.bundledSkillsDir, skillId, 'references', 'audit-rubric.md')
+    ].filter((p): p is string => Boolean(p))
+
+    for (const candidate of refCandidates) {
+      if (!fs.existsSync(candidate)) continue
+      try {
+        const raw = fs.readFileSync(candidate, 'utf8').trim()
+        if (raw) {
+          // Keep core S0-S3 grading and audit perspectives concise for system prompt caching
+          const trimmed = raw.length > 3200 ? `${raw.slice(0, 3200).trim()}\n…（其余量化量表按需参考）` : raw
+          return { filePath: candidate, content: trimmed }
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    return { content: fallback }
   }
 
   private collectAllSkillIds(): SkillId[] {

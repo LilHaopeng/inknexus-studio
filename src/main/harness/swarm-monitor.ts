@@ -7,27 +7,17 @@ export type MonitorAnomalyKind =
   | 'thinking-overflow'
 
 export function resolveAdaptiveThinkingOverflowLimit(
-  reasoning: ReasoningLevel | undefined,
+  _reasoning: ReasoningLevel | undefined,
   explicitLimit?: number
 ): number {
   if (typeof explicitLimit === 'number' && Number.isFinite(explicitLimit) && explicitLimit > 0) {
     return explicitLimit
   }
-  switch (reasoning) {
-    case 'off':
-      return 8_000
-    case 'low':
-      return 14_000
-    case 'medium':
-      return 18_000
-    case 'high':
-      return 26_000
-    case 'xhigh':
-    case 'max':
-      return 32_000
-    default:
-      return 18_000
-  }
+  // Do not hard-cap thinking character length by default: long-reasoning models
+  // (e.g. DeepSeek Reasoner/Pro) can legitimately think well past 14k chars while
+  // drafting or reviewing long fiction. Only excessive exact-overlap repetition loops
+  // or stream idle stalls should interrupt the run.
+  return 0
 }
 
 export interface RepetitionCheckResult {
@@ -53,67 +43,77 @@ export interface MemberWatchdogOptions extends MemberWatchdogConfig {
 }
 
 /**
- * Detects Spark-style chain-of-thought or prose infinite repetition loops over
- * the trailing 2800 characters of accumulated output.
+ * Detects excessive exact-overlap chain-of-thought or prose infinite repetition loops
+ * over the trailing 3600 characters of accumulated output, avoiding false positives
+ * on legitimate long-form reasoning or structured multi-dimension reviews.
  */
 export function detectRepetitionLoop(text: string): RepetitionCheckResult {
-  if (!text || text.length < 96) {
+  if (!text || text.length < 112) {
     return { looped: false }
   }
-  const tail = text.slice(-2800)
+  const tail = text.slice(-3600)
 
-  // 1. Check repeated normalized sentences/clauses in tail segments
+  // 1. Check strictly identical normalized sentences/clauses in tail segments
   const rawSegments = tail
     .split(/[。！？；\n.!?;]+/)
     .map((s) => s.replace(/\s+/g, ' ').trim())
-    .filter((s) => s.length >= 12)
+    .filter((s) => s.length >= 18)
 
   if (rawSegments.length >= 3) {
-    // 3 consecutive identical segments
-    for (let i = 0; i <= rawSegments.length - 3; i++) {
-      if (rawSegments[i] === rawSegments[i + 1] && rawSegments[i + 1] === rawSegments[i + 2]) {
-        return {
-          looped: true,
-          reason: `连续重复同一思考/语句片段 3 次（${rawSegments[i].slice(0, 32)}…）`,
-          repeatedSnippet: rawSegments[i].slice(0, 80)
+    // 3+ consecutive verbatim long segments (>= 36 chars) or 4+ consecutive identical segments (>= 18 chars)
+    let runLen = 1
+    for (let i = 1; i < rawSegments.length; i++) {
+      if (rawSegments[i] === rawSegments[i - 1]) {
+        runLen += 1
+        const threshold = rawSegments[i].length >= 36 ? 3 : 4
+        if (runLen >= threshold) {
+          return {
+            looped: true,
+            reason: `连续完全重复同一思考/语句片段 ${runLen} 次（${rawSegments[i].slice(0, 32)}…）`,
+            repeatedSnippet: rawSegments[i].slice(0, 80)
+          }
         }
+      } else {
+        runLen = 1
       }
     }
-    // >= 4 repeats within the trailing 16 segments
-    const windowSegs = rawSegments.slice(-16)
+
+    // >= 6 exact repeats of a substantial segment (>= 24 chars) within the trailing 20 segments
+    const windowSegs = rawSegments.slice(-20)
     const counts = new Map<string, number>()
     for (const seg of windowSegs) {
+      if (seg.length < 24) continue
       const next = (counts.get(seg) ?? 0) + 1
       counts.set(seg, next)
-      if (next >= 4) {
+      if (next >= 6) {
         return {
           looped: true,
-          reason: `尾部高频重复同一句段达 ${next} 次（${seg.slice(0, 32)}…）`,
+          reason: `尾部过度完全重复同一句段达 ${next} 次（${seg.slice(0, 32)}…）`,
           repeatedSnippet: seg.slice(0, 80)
         }
       }
     }
   }
 
-  // 2. Sliding n-gram block check for punctuation-free or structural loops
-  const blockLengths = [120, 80, 48, 24]
+  // 2. Non-overlapping exact block check for punctuation-free or structural dead loops
+  const blockLengths = [160, 100, 60, 28]
   for (const len of blockLengths) {
-    const windowSize = Math.min(tail.length, len * 6)
-    if (windowSize < len * 3) continue
+    const windowSize = Math.min(tail.length, len * 8)
+    if (windowSize < len * 4) continue
     const slice = tail.slice(-windowSize)
     const anchor = slice.slice(-len)
-    if (anchor.trim().length < Math.floor(len * 0.6)) continue
+    if (anchor.trim().length < Math.floor(len * 0.7)) continue
     let occurrences = 0
     let idx = 0
     while (idx <= slice.length - len) {
       const found = slice.indexOf(anchor, idx)
       if (found === -1) break
       occurrences += 1
-      idx = found + Math.max(1, Math.floor(len * 0.5))
-      if (occurrences >= 3) {
+      idx = found + len
+      if (occurrences >= 4) {
         return {
           looped: true,
-          reason: `检测到定长文本块重复循环 ${occurrences} 次（${anchor.trim().slice(0, 32)}…）`,
+          reason: `检测到完全重合的定长文本块死循环 ${occurrences} 次（${anchor.trim().slice(0, 32)}…）`,
           repeatedSnippet: anchor.trim().slice(0, 80)
         }
       }
@@ -124,8 +124,8 @@ export function detectRepetitionLoop(text: string): RepetitionCheckResult {
 }
 
 /**
- * Per-invocation Swarm Monitor Watchdog that catches repetition loops,
- * oversized thinking-only stalls, and stream idle timeouts.
+ * Per-invocation Swarm Monitor Watchdog that catches exact repetition dead loops
+ * and stream idle timeouts without artificially capping legitimate long thinking.
  */
 export class MemberWatchdog {
   private readonly idleTimeoutMs: number
@@ -136,6 +136,8 @@ export class MemberWatchdog {
   private lastActivityAt = Date.now()
   private thinkingBuf = ''
   private textBuf = ''
+  private totalThinkingChars = 0
+  private totalTextChars = 0
   private lastThinkingCheckedLen = 0
   private lastTextCheckedLen = 0
   private timer: ReturnType<typeof setInterval> | null = null
@@ -143,7 +145,7 @@ export class MemberWatchdog {
 
   constructor(opts: MemberWatchdogOptions) {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? 90_000
-    this.maxThinkingCharsWithoutText = opts.maxThinkingCharsWithoutText ?? 12_000
+    this.maxThinkingCharsWithoutText = opts.maxThinkingCharsWithoutText ?? 0
     this.checkIntervalMs = opts.checkIntervalMs ?? 2_000
     this.onAnomaly = opts.onAnomaly
   }
@@ -174,15 +176,16 @@ export class MemberWatchdog {
   feedThinking(delta: string): void {
     if (this.triggered || !delta) return
     this.lastActivityAt = Date.now()
+    this.totalThinkingChars += delta.length
     this.thinkingBuf += delta
-    if (this.thinkingBuf.length > 16_000 && this.textBuf.trim().length > 0) {
-      this.thinkingBuf = this.thinkingBuf.slice(-4000)
+    if (this.thinkingBuf.length > 12_000) {
+      this.thinkingBuf = this.thinkingBuf.slice(-6000)
     }
 
     if (
       this.maxThinkingCharsWithoutText > 0 &&
       this.textBuf.trim().length === 0 &&
-      this.thinkingBuf.length >= this.maxThinkingCharsWithoutText
+      this.totalThinkingChars >= this.maxThinkingCharsWithoutText
     ) {
       this.trigger({
         kind: 'thinking-overflow',
@@ -191,8 +194,8 @@ export class MemberWatchdog {
       return
     }
 
-    if (this.thinkingBuf.length - this.lastThinkingCheckedLen >= 120) {
-      this.lastThinkingCheckedLen = this.thinkingBuf.length
+    if (this.totalThinkingChars - this.lastThinkingCheckedLen >= 160) {
+      this.lastThinkingCheckedLen = this.totalThinkingChars
       const check = detectRepetitionLoop(this.thinkingBuf)
       if (check.looped) {
         this.trigger({
@@ -207,12 +210,13 @@ export class MemberWatchdog {
   feedText(delta: string): void {
     if (this.triggered || !delta) return
     this.lastActivityAt = Date.now()
+    this.totalTextChars += delta.length
     this.textBuf += delta
-    if (this.textBuf.length > 8000) {
-      this.textBuf = this.textBuf.slice(-4000)
+    if (this.textBuf.length > 12_000) {
+      this.textBuf = this.textBuf.slice(-6000)
     }
-    if (this.textBuf.length - this.lastTextCheckedLen >= 120) {
-      this.lastTextCheckedLen = this.textBuf.length
+    if (this.totalTextChars - this.lastTextCheckedLen >= 160) {
+      this.lastTextCheckedLen = this.totalTextChars
       const check = detectRepetitionLoop(this.textBuf)
       if (check.looped) {
         this.trigger({
