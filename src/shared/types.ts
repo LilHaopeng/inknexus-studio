@@ -416,6 +416,7 @@ export interface SwarmMemberRecord {
   selection: AgentSelection
   sessionId?: string
   currentTaskTitle?: string
+  lastError?: string
   roundCount: number
   lastOutputSnippet?: string
   compactedMemory?: CompactedContextRecord | null
@@ -543,7 +544,7 @@ export interface MonitorRecoveryCardPayload {
   failedMemberRole: SwarmMemberRole
   failedMemberName: string
   failedStage: 'world' | 'outline' | 'draft' | 'review'
-  anomalyKind: 'thinking-loop' | 'text-loop' | 'idle-stall' | 'thinking-overflow' | 'empty-output'
+  anomalyKind: 'thinking-loop' | 'text-loop' | 'idle-stall' | 'thinking-overflow' | 'empty-output' | 'execution-error'
   reason: string
   attemptedReasoningLevels: ReasoningLevel[]
   currentSelection: AgentSelection
@@ -558,7 +559,9 @@ export interface MonitorRecoveryCardPayload {
     executePrompt: string
     planSummary?: string
     needsWorldArchitect: boolean
+    skipWorldWriting?: boolean
     needsOutlineArchitect: boolean
+    skipOutlineWriting?: boolean
     runWriter: boolean
     runReview: boolean
     maxRevisions: number

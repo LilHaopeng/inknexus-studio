@@ -178,6 +178,12 @@ export const HOST_ISOLATION_HEADER = [
   '请始终以墨枢中文创作总管的身份直接回答，当作者征询脑洞、题材方向、对标参考或设定建议时，请直接展开结构化创意分析与举例。'
 ].join('\n')
 
+export const CREW_DIRECT_OUTPUT_GUARD = [
+  '【墨枢无头创作输出约束（最高优先级）】',
+  '当前处于无头协作通道，本轮严禁调用任何写入/修改文件或执行终端命令的工具（如 write_to_file、replace_file_content、run_command 等，否则会触发权限阻塞导致交稿失败）。',
+  '如需参考磁盘设定，仅允许使用只读文件读取工具（如 read_file / view_file）；最终必须直接把完整的 Markdown 成果作为正文文本回复输出，由墨枢工作台自动落盘。'
+].join('\n')
+
 /**
  * Unwraps npm-generated Windows `.cmd` shims (`%dp0%\...\bundle\cli.js` or `...\cli.exe`)
  * so Electron can spawn the underlying JS script (via Node) or native `.exe` directly,
@@ -310,7 +316,12 @@ export function buildCliCommandArgs(params: {
   )
   let cmd = backend.executablePath
   let args: string[] = []
-  let env: NodeJS.ProcessEnv = applyCustomEnv({ ...(params.baseEnv ?? process.env) }, backend.customEnv)
+  const baseEnvCopy: NodeJS.ProcessEnv = { ...(params.baseEnv ?? process.env) }
+  if (process.platform === 'win32') {
+    if (!baseEnvCopy.PYTHONUTF8) baseEnvCopy.PYTHONUTF8 = '1'
+    if (!baseEnvCopy.PYTHONIOENCODING) baseEnvCopy.PYTHONIOENCODING = 'utf-8'
+  }
+  let env: NodeJS.ProcessEnv = applyCustomEnv(baseEnvCopy, backend.customEnv)
   let promptDeliveredViaArg = false
   let stdinPrompt: string | undefined
   let usesNativeSystemPrompt = false
@@ -351,6 +362,16 @@ export function buildCliCommandArgs(params: {
     }
     if (req.permissionMode === 'auto-write') {
       args.push('--mode', 'accept-edits')
+    }
+    if (req.permissionMode !== 'auto-write' || req.pureDialogue || req.readOnlyTools) {
+      fs.mkdirSync(tmpRoot, { recursive: true })
+      const settingsPath = path.join(
+        tmpRoot,
+        `inknexus-agy-settings-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`
+      )
+      fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['command(*)'] } }), 'utf8')
+      tempFiles.push(settingsPath)
+      args.push('--settings', settingsPath)
     }
     if (req.sessionId) args.push('--conversation', req.sessionId)
 
@@ -827,17 +848,36 @@ export function extractEventPayloadFromJson(ev: Record<string, unknown>): Parsed
     }
     if (!out.thinking && typeof su.thinking === 'string' && su.thinking) out.thinking = su.thinking
     if (!out.thinking && typeof su.thought === 'string' && su.thought) out.thinking = su.thought
+    const stepCallId =
+      typeof su.step_id === 'string'
+        ? su.step_id
+        : typeof su.step_index === 'number'
+          ? `agy_step_${su.step_index}`
+          : undefined
+    const stateUpper = typeof su.state === 'string' ? su.state.toUpperCase() : ''
     if ((su.step_type === 'tool_call' || su.step_type === 'tool') && typeof su.tool_name === 'string') {
-      out.toolName = su.tool_name
-      if (typeof su.step_id === 'string') out.toolCallId = su.step_id
-      const toolInfo = su.tool_info as { parameters?: Record<string, unknown> } | undefined
-      if (toolInfo?.parameters && typeof toolInfo.parameters === 'object') {
-        const preview = extractToolArgsPreview(toolInfo.parameters)
-        if (preview) out.toolArgs = preview
+      const toolInfo = su.tool_info as
+        | { parameters?: Record<string, unknown>; output?: unknown }
+        | undefined
+      if (stateUpper === 'DONE' || stateUpper === 'ERROR' || stateUpper === 'FAILED') {
+        out.toolResultId = stepCallId
+        out.toolResultName = su.tool_name
+        out.toolResultSummary =
+          summarizeToolResultContent(toolInfo?.output ?? su.result ?? su.text) || '已完成'
+        out.toolResultError = Boolean(
+          su.is_error || su.error || stateUpper === 'ERROR' || stateUpper === 'FAILED'
+        )
+      } else {
+        out.toolName = su.tool_name
+        out.toolCallId = stepCallId
+        if (toolInfo?.parameters && typeof toolInfo.parameters === 'object') {
+          const preview = extractToolArgsPreview(toolInfo.parameters)
+          if (preview) out.toolArgs = preview
+        }
+        out.toolCalls = [{ id: out.toolCallId, name: out.toolName, argsPreview: out.toolArgs }]
       }
-      out.toolCalls = [{ id: out.toolCallId, name: out.toolName, argsPreview: out.toolArgs }]
     } else if (su.step_type === 'tool_result' && typeof su.tool_name === 'string') {
-      out.toolResultId = typeof su.step_id === 'string' ? su.step_id : undefined
+      out.toolResultId = stepCallId
       out.toolResultName = su.tool_name
       out.toolResultSummary =
         typeof su.result === 'string'
@@ -846,6 +886,8 @@ export function extractEventPayloadFromJson(ev: Record<string, unknown>): Parsed
             ? su.text.slice(0, 100)
             : '已完成'
       out.toolResultError = Boolean(su.is_error || su.error)
+    } else if (su.step_type === 'agent_response' && !out.text && !out.thinking) {
+      out.statusPhase = '正在思考…'
     }
     const parsedUsage = parseUsageObject(su.usage, su.duration_seconds, su.duration_ms)
     if (parsedUsage) out.usage = parsedUsage
@@ -1648,8 +1690,10 @@ export class CliSubprocessRunner {
           return
         }
         if (!fullText.trim()) {
-          const emptyMsg =
-            '模型已完成思考但未返回正文回复（可能因工具权限受限或请求被中断），请点击「重新生成」重试或切换模型。'
+          const stderrSnippet = stderrBuf.trim().replace(/\s+/g, ' ').slice(0, 260)
+          const emptyMsg = stderrSnippet
+            ? `模型已完成思考但未返回正文回复（${stderrSnippet}），请点击「重新生成」重试或切换模型。`
+            : '模型已完成思考但未返回正文回复（可能因工具权限受限或请求被中断），请点击「重新生成」重试或切换模型。'
           req.onEvent({ requestId: req.requestId, type: 'error', message: emptyMsg })
           reject(new Error(emptyMsg))
           return

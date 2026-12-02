@@ -2473,7 +2473,23 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       void handleResumePausedWorkflow({
         pausedId: activeSession?.pausedWorkflow?.id,
         action: 'resume'
+      }),
+    retryFailedMember: (memberId: string) => {
+      const pendingMsg = [...(activeSession?.messages ?? [])]
+        .reverse()
+        .find(
+          (m) =>
+            m.recoveryCard?.status === 'pending' &&
+            (m.recoveryCard.failedMemberId === memberId ||
+              m.recoveryCard.failedMemberRole ===
+                activeSession?.members.find((mem) => mem.id === memberId)?.role)
+        )
+      if (!pendingMsg?.recoveryCard) return
+      return handleRecoverPipeline({
+        recoveryId: pendingMsg.recoveryCard.id,
+        action: 'retry-lower-or-off'
       })
+    }
   })
   crewCallbacksRef.current = {
     sendToMember: handleSendToMember,
@@ -2483,7 +2499,23 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       void handleResumePausedWorkflow({
         pausedId: activeSession?.pausedWorkflow?.id,
         action: 'resume'
+      }),
+    retryFailedMember: (memberId: string) => {
+      const pendingMsg = [...(activeSession?.messages ?? [])]
+        .reverse()
+        .find(
+          (m) =>
+            m.recoveryCard?.status === 'pending' &&
+            (m.recoveryCard.failedMemberId === memberId ||
+              m.recoveryCard.failedMemberRole ===
+                activeSession?.members.find((mem) => mem.id === memberId)?.role)
+        )
+      if (!pendingMsg?.recoveryCard) return
+      return handleRecoverPipeline({
+        recoveryId: pendingMsg.recoveryCard.id,
+        action: 'retry-lower-or-off'
       })
+    }
   }
   const stableSendToMember = useCallback(
     (memberId: string, message: string) => crewCallbacksRef.current.sendToMember(memberId, message),
@@ -2500,6 +2532,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   )
   const stableResumePausedWorkflow = useCallback(
     () => crewCallbacksRef.current.resumePaused(),
+    []
+  )
+  const stableRetryFailedMember = useCallback(
+    (memberId: string) => crewCallbacksRef.current.retryFailedMember(memberId),
     []
   )
   const isSpecLocked = messages.length > 0 || specLocked
@@ -4192,6 +4228,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                       onSwitchMemberModel={stableSwitchMemberModel}
                       onInterruptMember={stableInterruptMember}
                       onResumePausedWorkflow={stableResumePausedWorkflow}
+                      onRetryFailedMember={stableRetryFailedMember}
                     />
                   </div>
                 )}

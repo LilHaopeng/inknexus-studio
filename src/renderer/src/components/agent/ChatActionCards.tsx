@@ -975,6 +975,15 @@ const STAGE_LABELS: Record<MonitorRecoveryCardPayload['failedStage'], string> = 
   review: '审校核验阶段'
 }
 
+const ANOMALY_TITLES: Record<MonitorRecoveryCardPayload['anomalyKind'], string> = {
+  'thinking-loop': '监察哨熔断保护',
+  'text-loop': '监察哨熔断保护',
+  'idle-stall': '监察哨熔断保护',
+  'thinking-overflow': '监察哨熔断保护',
+  'empty-output': '未产出正文异常',
+  'execution-error': '成员执行异常'
+}
+
 export const MonitorRecoveryCard: React.FC<MonitorRecoveryCardProps> = ({
   payload,
   busy = false,
@@ -1017,7 +1026,7 @@ export const MonitorRecoveryCard: React.FC<MonitorRecoveryCardProps> = ({
           </span>
           <div className="text-xs">
             <div className="font-semibold text-text-primary">
-              监察哨熔断保护 · {payload.failedMemberName}（{STAGE_LABELS[payload.failedStage]}）
+              {ANOMALY_TITLES[payload.anomalyKind] ?? '监察哨熔断保护'} · {payload.failedMemberName}（{STAGE_LABELS[payload.failedStage]}）
             </div>
             <div className="mt-0.5 text-[0.75rem] text-text-secondary">{payload.reason}</div>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[0.72rem] text-text-muted">
