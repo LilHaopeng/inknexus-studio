@@ -21,12 +21,14 @@ vi.mock('electron', () => ({
 
 import {
   classifyVersionRelation,
+  cleanupPreviousVersionArtifacts,
   compareSemver,
   computePayloadStats,
   detectExistingInstall,
   getArgValue,
   getDiskFreeBytes,
   inspectInstallDir,
+  isProtectedUserRelativePath,
   launchInstalledExecutable,
   performInstall
 } from '../src/main/installer/installer-main'
@@ -189,6 +191,115 @@ describe('Custom Aurora installer helpers, upgrade detection & root uninstall.ex
       expect(unrefMock).toHaveBeenCalledTimes(1)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('cleans obsolete prior-version app binaries and cross-dir installs during overwrite while strictly preserving user data and unknown root files', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-overwrite-'))
+    const payloadDir = path.join(tmpRoot, 'payload')
+    const installDir = path.join(tmpRoot, 'InkNexusStudio')
+    const oldPrevDir = path.join(tmpRoot, 'OldVersionDir')
+
+    try {
+      // Prepare new payload
+      fs.mkdirSync(path.join(payloadDir, 'resources'), { recursive: true })
+      fs.writeFileSync(path.join(payloadDir, '墨枢 InkNexus Studio.exe'), 'new-exe', 'utf8')
+      fs.writeFileSync(path.join(payloadDir, 'uninstall.exe'), 'new-uninst', 'utf8')
+      fs.writeFileSync(path.join(payloadDir, 'resources', 'app.asar'), 'new-asar', 'utf8')
+      fs.writeFileSync(path.join(payloadDir, 'resources', 'AGENT_AUTO_CONFIG.md'), '# Auto', 'utf8')
+
+      // Populate installDir with obsolete previous-version files + user-protected data
+      fs.mkdirSync(path.join(installDir, 'resources', 'py-deps'), { recursive: true })
+      fs.mkdirSync(path.join(installDir, 'Contents', '长文小说', '我的书', '正文'), { recursive: true })
+      fs.mkdirSync(path.join(installDir, 'skills', 'my-custom-skill'), { recursive: true })
+      fs.mkdirSync(path.join(installDir, '个人笔记'), { recursive: true })
+
+      fs.writeFileSync(
+        path.join(installDir, 'resources', 'install-manifest.json'),
+        JSON.stringify({ version: '2.1.9', files: ['resources/old-obsolete.dat'] }),
+        'utf8'
+      )
+      fs.writeFileSync(path.join(installDir, 'resources', 'old-obsolete.dat'), 'old-data', 'utf8')
+      fs.writeFileSync(path.join(installDir, '墨枢 InkNexus Studio.exe.bak'), 'old-bak', 'utf8')
+      fs.writeFileSync(path.join(installDir, 'resources', 'app.asar.bak'), 'old-asar-bak', 'utf8')
+      fs.writeFileSync(path.join(installDir, 'old-electron-v1.dll'), 'old-dll', 'utf8')
+      fs.writeFileSync(path.join(installDir, 'uninstall.cmd'), 'legacy', 'utf8')
+
+      const userChapter = path.join(installDir, 'Contents', '长文小说', '我的书', '正文', '第001章.md')
+      const userSkill = path.join(installDir, 'skills', 'my-custom-skill', 'SKILL.md')
+      const userAgents = path.join(installDir, 'custom-agents.json')
+      const pyDepFile = path.join(installDir, 'resources', 'py-deps', 'docx.py')
+      const customNote = path.join(installDir, '个人笔记', 'note.txt')
+      fs.writeFileSync(userChapter, '# 第一章', 'utf8')
+      fs.writeFileSync(userSkill, '# My Skill', 'utf8')
+      fs.writeFileSync(userAgents, '{"agents":[]}', 'utf8')
+      fs.writeFileSync(pyDepFile, '# docx', 'utf8')
+      fs.writeFileSync(customNote, 'keep-me', 'utf8')
+
+      // Populate a distinct old installation directory with app binaries, Electron licenses, and loose user files
+      fs.mkdirSync(path.join(oldPrevDir, 'resources'), { recursive: true })
+      fs.mkdirSync(path.join(oldPrevDir, 'Contents', '长文小说'), { recursive: true })
+      fs.mkdirSync(path.join(oldPrevDir, 'skills', 'user-skill'), { recursive: true })
+      fs.writeFileSync(path.join(oldPrevDir, '墨枢 InkNexus Studio.exe'), 'old-dir-exe', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'resources', 'app.asar'), 'old-dir-asar', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'old.dll'), 'old-dir-dll', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'LICENSE.electron.txt'), 'MIT', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'LICENSES.chromium.html'), '<html></html>', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, '个人草稿.txt'), 'user-loose-txt', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, '参考页.html'), '<html>user</html>', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'Contents', '长文小说', 'old-draft.md'), 'draft', 'utf8')
+      fs.writeFileSync(path.join(oldPrevDir, 'skills', 'user-skill', 'SKILL.md'), '# Skill', 'utf8')
+
+      await performInstall({
+        payloadDir,
+        installDir,
+        previousInstallDir: oldPrevDir,
+        createDesktopShortcut: false,
+        createStartMenuShortcut: false,
+        launchOnStartup: false,
+        skipSystemRegistration: true,
+        appVersion: '2.1.10'
+      })
+
+      // Old binaries, manifest-orphans, .bak, and legacy uninstall.cmd were deleted
+      expect(fs.existsSync(path.join(installDir, 'resources', 'old-obsolete.dat'))).toBe(false)
+      expect(fs.existsSync(path.join(installDir, '墨枢 InkNexus Studio.exe.bak'))).toBe(false)
+      expect(fs.existsSync(path.join(installDir, 'resources', 'app.asar.bak'))).toBe(false)
+      expect(fs.existsSync(path.join(installDir, 'old-electron-v1.dll'))).toBe(false)
+      expect(fs.existsSync(path.join(installDir, 'uninstall.cmd'))).toBe(false)
+
+      // New manifest & version marker were written
+      expect(fs.existsSync(path.join(installDir, 'resources', 'install-manifest.json'))).toBe(true)
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(installDir, 'resources', 'install-manifest.json'), 'utf8')
+      ) as { version: string; files: string[] }
+      expect(manifest.version).toBe('2.1.10')
+      expect(manifest.files).toContain('resources/app.asar')
+
+      // All user assets inside installDir are preserved
+      expect(fs.readFileSync(userChapter, 'utf8')).toBe('# 第一章')
+      expect(fs.readFileSync(userSkill, 'utf8')).toBe('# My Skill')
+      expect(fs.readFileSync(userAgents, 'utf8')).toBe('{"agents":[]}')
+      expect(fs.readFileSync(pyDepFile, 'utf8')).toBe('# docx')
+      expect(fs.readFileSync(customNote, 'utf8')).toBe('keep-me')
+
+      // Cross-dir old app binaries & known Electron licenses removed while Contents/, skills/, and user loose .txt/.html preserved
+      expect(fs.existsSync(path.join(oldPrevDir, '墨枢 InkNexus Studio.exe'))).toBe(false)
+      expect(fs.existsSync(path.join(oldPrevDir, 'resources', 'app.asar'))).toBe(false)
+      expect(fs.existsSync(path.join(oldPrevDir, 'old.dll'))).toBe(false)
+      expect(fs.existsSync(path.join(oldPrevDir, 'LICENSE.electron.txt'))).toBe(false)
+      expect(fs.existsSync(path.join(oldPrevDir, 'LICENSES.chromium.html'))).toBe(false)
+      expect(fs.existsSync(path.join(oldPrevDir, '个人草稿.txt'))).toBe(true)
+      expect(fs.existsSync(path.join(oldPrevDir, '参考页.html'))).toBe(true)
+      expect(fs.existsSync(path.join(oldPrevDir, 'Contents', '长文小说', 'old-draft.md'))).toBe(true)
+      expect(fs.existsSync(path.join(oldPrevDir, 'skills', 'user-skill', 'SKILL.md'))).toBe(true)
+
+      expect(isProtectedUserRelativePath('Contents/a.md')).toBe(true)
+      expect(isProtectedUserRelativePath('resources/py-deps/pypdf/__init__.py')).toBe(true)
+      expect(isProtectedUserRelativePath('resources/app.asar')).toBe(false)
+      expect(typeof cleanupPreviousVersionArtifacts).toBe('function')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
 })

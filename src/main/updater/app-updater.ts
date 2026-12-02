@@ -201,6 +201,37 @@ export function isNewerSemver(latest: string, current: string): boolean {
   return false
 }
 
+export function buildSilentInstallerScriptLines(params: {
+  installerPath: string
+  relaunchExe: string
+  metaPath: string
+  installDir?: string
+}): string[] {
+  const isPortable = /portable/i.test(params.installerPath)
+  if (isPortable) {
+    return [
+      '@echo off',
+      'chcp 65001 >nul',
+      'timeout /t 2 /nobreak >nul',
+      `start "" "${params.installerPath}"`
+    ]
+  }
+  const targetInstallDir = params.installDir || path.dirname(params.relaunchExe)
+  const updatesDir = path.dirname(params.installerPath)
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    'timeout /t 2 /nobreak >nul',
+    `"${params.installerPath}" /S /INSTALLDIR="${targetInstallDir}"`,
+    'if %errorlevel% equ 0 (',
+    `  if exist "${params.metaPath}" del /f /q "${params.metaPath}" >nul 2>nul`,
+    `  if exist "${params.installerPath}" del /f /q "${params.installerPath}" >nul 2>nul`,
+    `  del /f /q "${path.join(updatesDir, '*.part')}" >nul 2>nul`,
+    ')',
+    `if exist "${params.relaunchExe}" (start "" "${params.relaunchExe}")`
+  ]
+}
+
 export class AppUpdaterService {
   private readonly appDataRoot: string
   private readonly retryDelayMs: number
@@ -604,6 +635,7 @@ export class AppUpdaterService {
         }
         fs.mkdirSync(this.appDataRoot, { recursive: true })
         fs.writeFileSync(this.getPendingMetaPath(), JSON.stringify(pending, null, 2), 'utf8')
+        this.cleanupStaleUpdateInstallers()
         notifyProgress(100, `v${pending.version} 已下载完成，可点击重启安装或下次打开自动安装`)
         return pending
       } catch (err) {
@@ -623,22 +655,52 @@ export class AppUpdaterService {
     )
   }
 
+  cleanupStaleUpdateInstallers(): number {
+    const updateDir = this.getUpdatesDir()
+    if (!fs.existsSync(updateDir)) return 0
+    const pending = this.getPendingUpdate()
+    const keepInstallerLower = pending?.installerPath ? path.resolve(pending.installerPath).toLowerCase() : ''
+    let deleted = 0
+
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(updateDir, { withFileTypes: true })
+    } catch {
+      return 0
+    }
+
+    for (const ent of entries) {
+      if (!ent.isFile()) continue
+      const full = path.join(updateDir, ent.name)
+      const lower = ent.name.toLowerCase()
+      const resolvedLower = path.resolve(full).toLowerCase()
+      if (keepInstallerLower && resolvedLower === keepInstallerLower) continue
+      const isOldInstallerOrTemp =
+        lower.endsWith('.exe') ||
+        lower.endsWith('.part') ||
+        (!pending && lower === 'install_and_relaunch.cmd')
+      if (!isOldInstallerOrTemp) continue
+      try {
+        fs.unlinkSync(full)
+        deleted += 1
+      } catch {
+        // ignore locked file
+      }
+    }
+    return deleted
+  }
+
   private spawnSilentInstallerScript(pending: PendingAppUpdate, relaunchExe: string): void {
     const updateDir = this.getUpdatesDir()
     fs.mkdirSync(updateDir, { recursive: true })
     const batPath = path.join(updateDir, 'install_and_relaunch.cmd')
     const metaPath = this.getPendingMetaPath()
-    const isPortable = /portable/i.test(pending.installerPath)
-
-    const scriptLines = isPortable
-      ? ['@echo off', 'timeout /t 2 /nobreak >nul', `start "" "${pending.installerPath}"`]
-      : [
-          '@echo off',
-          'timeout /t 2 /nobreak >nul',
-          `"${pending.installerPath}" /S`,
-          `if exist "${metaPath}" del /f /q "${metaPath}" >nul 2>nul`,
-          `if exist "${relaunchExe}" (start "" "${relaunchExe}")`
-        ]
+    const scriptLines = buildSilentInstallerScriptLines({
+      installerPath: pending.installerPath,
+      relaunchExe,
+      metaPath,
+      installDir: path.dirname(relaunchExe)
+    })
 
     fs.writeFileSync(batPath, scriptLines.join('\r\n'), 'utf8')
     const child = spawn('cmd.exe', ['/c', batPath], {
@@ -652,6 +714,10 @@ export class AppUpdaterService {
   installPendingAndRelaunch(): boolean {
     const pending = this.getPendingUpdate()
     if (!pending) return false
+    if (!isNewerSemver(pending.version, this.getCurrentVersion())) {
+      this.clearPendingUpdate(true)
+      return false
+    }
     this.spawnSilentInstallerScript(pending, process.execPath)
     setTimeout(() => {
       app.quit()
@@ -662,6 +728,10 @@ export class AppUpdaterService {
   applyPendingUpdateOnLaunchIfNeeded(): boolean {
     const pending = this.getPendingUpdate()
     if (!pending) return false
+    if (!isNewerSemver(pending.version, this.getCurrentVersion())) {
+      this.clearPendingUpdate(true)
+      return false
+    }
     this.spawnSilentInstallerScript(pending, process.execPath)
     return true
   }

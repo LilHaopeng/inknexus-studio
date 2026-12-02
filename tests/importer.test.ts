@@ -1,4 +1,3 @@
-import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -94,11 +93,26 @@ describe('ImporterService & ProjectManager', () => {
     fs.mkdirSync(path.join(workRoot, '长文小说'), { recursive: true })
 
     const pdfPath = path.join(workRoot, '大纲参考.pdf')
-    execFileSync('python', [
-      '-c',
-      `import fitz, sys; doc = fitz.open(); p = doc.new_page(); p.insert_text((72, 72), "Story DNA: PDF Test World Rule"); doc.save(sys.argv[1]); doc.close()`,
-      pdfPath
-    ])
+    const streamContent = 'BT\n/F1 12 Tf\n72 720 Td\n(Story DNA: PDF Test World Rule) Tj\nET\n'
+    const pdfObjects = [
+      '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n',
+      `4 0 obj\n<< /Length ${Buffer.byteLength(streamContent, 'latin1')} >>\nstream\n${streamContent}endstream\nendobj\n`
+    ]
+    let pdfBody = '%PDF-1.4\n'
+    const offsets = [0]
+    for (const obj of pdfObjects) {
+      offsets.push(Buffer.byteLength(pdfBody, 'latin1'))
+      pdfBody += obj
+    }
+    const xrefStart = Buffer.byteLength(pdfBody, 'latin1')
+    pdfBody += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`
+    for (let i = 1; i < offsets.length; i++) {
+      pdfBody += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`
+    }
+    pdfBody += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`
+    fs.writeFileSync(pdfPath, pdfBody, 'latin1')
 
     const store = new AppDataStore({ rootDir: appData })
     const pm = new ProjectManager(store)

@@ -11,7 +11,7 @@ vi.mock('electron', () => ({
   }
 }))
 
-import { AppUpdaterService, isNewerSemver } from '../src/main/updater/app-updater'
+import { AppUpdaterService, buildSilentInstallerScriptLines, isNewerSemver } from '../src/main/updater/app-updater'
 import { SKILL_GITHUB_REGISTRY } from '../src/main/updater/skill-updater'
 import { SkillLoader } from '../src/main/orchestrator/skill-loader'
 
@@ -259,5 +259,60 @@ describe('Semver update comparison, staged updates, Skill pinning & @LilHaopeng 
     )
     expect(info.assetSize).toBeGreaterThan(90 * 1024 * 1024)
     expect(info.releaseNotes).toContain('修复 403 限流回退')
+  })
+
+  it('writes chcp 65001 UTF-8 codepage, passes /INSTALLDIR, and self-cleans installers on success', () => {
+    const lines = buildSilentInstallerScriptLines({
+      installerPath: 'C:\\Temp\\墨枢测试安装.exe',
+      relaunchExe: 'D:\\软件\\墨枢\\InkNexusStudio\\墨枢 InkNexus Studio.exe',
+      metaPath: 'C:\\Temp\\pending-update.json'
+    })
+    expect(lines[0]).toBe('@echo off')
+    expect(lines[1]).toBe('chcp 65001 >nul')
+    expect(
+      lines.some((l) => l.includes('/S /INSTALLDIR="D:\\软件\\墨枢\\InkNexusStudio"'))
+    ).toBe(true)
+    expect(lines.some((l) => l.includes('del /f /q "C:\\Temp\\墨枢测试安装.exe"'))).toBe(true)
+    expect(lines.some((l) => l.includes('D:\\软件\\墨枢\\InkNexusStudio\\墨枢 InkNexus Studio.exe'))).toBe(true)
+  })
+
+  it('cleanupStaleUpdateInstallers removes old installers when no newer pending update exists, keeping active newer ones', () => {
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'inknexus-upd-clean-'))
+    tempDirs.push(tmpAppData)
+    const updatesDir = path.join(tmpAppData, 'updates')
+    fs.mkdirSync(updatesDir, { recursive: true })
+
+    const oldExe = path.join(updatesDir, 'InkNexus.Studio.Setup.1.9.9.exe')
+    const stalePart = path.join(updatesDir, 'InkNexus.Studio.Setup.2.1.0.exe.part')
+    const activeExe = path.join(updatesDir, 'InkNexus.Studio.Setup.2.2.0.exe')
+    const batFile = path.join(updatesDir, 'install_and_relaunch.cmd')
+
+    fs.writeFileSync(oldExe, 'old', 'utf8')
+    fs.writeFileSync(stalePart, 'part', 'utf8')
+    fs.writeFileSync(activeExe, 'new', 'utf8')
+    fs.writeFileSync(batFile, '@echo off', 'utf8')
+    fs.writeFileSync(
+      path.join(tmpAppData, 'pending-update.json'),
+      JSON.stringify({
+        version: '2.2.0',
+        installerPath: activeExe,
+        assetName: 'InkNexus.Studio.Setup.2.2.0.exe',
+        downloadedAt: Date.now()
+      }),
+      'utf8'
+    )
+
+    const updater = new AppUpdaterService(tmpAppData)
+    const deleted1 = updater.cleanupStaleUpdateInstallers()
+    expect(deleted1).toBe(2)
+    expect(fs.existsSync(oldExe)).toBe(false)
+    expect(fs.existsSync(stalePart)).toBe(false)
+    expect(fs.existsSync(activeExe)).toBe(true)
+
+    updater.clearPendingUpdate(false)
+    const deleted2 = updater.cleanupStaleUpdateInstallers()
+    expect(deleted2).toBe(2)
+    expect(fs.existsSync(activeExe)).toBe(false)
+    expect(fs.existsSync(batFile)).toBe(false)
   })
 })

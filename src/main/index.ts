@@ -138,6 +138,7 @@ app.whenReady().then(async () => {
         app.exit(0)
         return
       }
+      bootUpdater.cleanupStaleUpdateInstallers()
     } catch {
       // Never block normal startup if pending update check fails
     }

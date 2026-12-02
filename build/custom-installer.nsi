@@ -24,11 +24,20 @@ Section "Install"
 
   ${GetParameters} $R0
   ClearErrors
+  ${GetOptions} $R0 "/INSTALLDIR=" $R2
+  IfErrors 0 +2
+    StrCpy $R2 ""
+  ClearErrors
   ${GetOptions} $R0 "/S" $R1
   IfErrors run_gui run_silent
 
 run_silent:
+  StrCmp $R2 "" 0 run_silent_dir
   ExecWait '"$PLUGINSDIR\payload\墨枢 InkNexus Studio.exe" --installer-mode --silent --payload-dir="$PLUGINSDIR\payload"' $0
+  Goto done
+
+run_silent_dir:
+  ExecWait '"$PLUGINSDIR\payload\墨枢 InkNexus Studio.exe" --installer-mode --silent --payload-dir="$PLUGINSDIR\payload" --install-dir="$R2"' $0
   Goto done
 
 run_gui:

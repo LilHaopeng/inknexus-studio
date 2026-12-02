@@ -1,37 +1,11 @@
-import { execFileSync, spawn } from 'child_process'
+import { spawn } from 'child_process'
 import fs from 'fs'
-import os from 'os'
 import path from 'path'
 import zlib from 'zlib'
 import type { CreationMode, LintIssue, LintReport, SkillId } from '@shared/types'
 import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
+import { buildPythonEnvWithDeps, findRealPythonAsync } from '../installer/windows-env-setup'
 import { SkillLoader } from '../orchestrator/skill-loader'
-
-function findPython(): { cmd: string; prefixArgs: string[] } | null {
-  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
-  const probes: Array<{ cmd: string; prefixArgs: string[] }> = [
-    { cmd: 'python', prefixArgs: [] },
-    { cmd: 'py', prefixArgs: ['-3'] },
-    { cmd: 'python3', prefixArgs: [] },
-    { cmd: 'C:\\Python314\\python.exe', prefixArgs: [] },
-    { cmd: 'C:\\Python313\\python.exe', prefixArgs: [] },
-    { cmd: 'C:\\Python312\\python.exe', prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python313', 'python.exe'), prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python312', 'python.exe'), prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python311', 'python.exe'), prefixArgs: [] }
-  ]
-
-  for (const probe of probes) {
-    if (path.isAbsolute(probe.cmd) && !fs.existsSync(probe.cmd)) continue
-    try {
-      execFileSync(probe.cmd, [...probe.prefixArgs, '--version'], { windowsHide: true, timeout: 2500, stdio: 'ignore' })
-      return probe
-    } catch {
-      // try next candidate
-    }
-  }
-  return null
-}
 
 function escapeXml(text: string): string {
   return text
@@ -262,20 +236,26 @@ function runBuiltinFallbackLint(absFile: string): LintReport {
 }
 
 export class PythonRunner {
-  private readonly pythonExe: { cmd: string; prefixArgs: string[] } | null
+  private pythonExe: { cmd: string; prefixArgs: string[] } | null | undefined = undefined
 
-  constructor(private readonly skillLoader: SkillLoader) {
-    this.pythonExe = findPython()
+  constructor(private readonly skillLoader: SkillLoader) {}
+
+  private async ensurePythonExe(): Promise<{ cmd: string; prefixArgs: string[] } | null> {
+    if (this.pythonExe !== undefined) return this.pythonExe
+    const detected = await findRealPythonAsync()
+    this.pythonExe = detected ? { cmd: detected.cmd, prefixArgs: detected.prefixArgs } : null
+    return this.pythonExe
   }
 
   async runScript(scriptPath: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
-    if (!this.pythonExe) {
+    const py = await this.ensurePythonExe()
+    if (!py) {
       return { code: 127, stdout: '', stderr: '本机未检测到 Python 环境' }
     }
     return new Promise((resolve) => {
-      const child = spawn(this.pythonExe!.cmd, [...this.pythonExe!.prefixArgs, scriptPath, ...args], {
+      const child = spawn(py.cmd, [...py.prefixArgs, scriptPath, ...args], {
         cwd: cwd || path.dirname(scriptPath),
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+        env: buildPythonEnvWithDeps(process.env),
         windowsHide: true
       })
       let stdout = ''
@@ -324,7 +304,8 @@ export class PythonRunner {
     }
 
     const scriptPath = this.skillLoader.getScriptPath(skillId, scriptName)
-    if (!scriptPath || !this.pythonExe) {
+    const py = scriptPath ? await this.ensurePythonExe() : null
+    if (!scriptPath || !py) {
       return runBuiltinFallbackLint(absFile)
     }
 
@@ -390,7 +371,8 @@ export class PythonRunner {
       outputFiles.push(outDocx)
     }
 
-    if (scriptPath && this.pythonExe) {
+    const py = scriptPath ? await this.ensurePythonExe() : null
+    if (scriptPath && py) {
       const res = await this.runScript(scriptPath, args, params.projectRoot)
       const produced = outputFiles.filter((f) => fs.existsSync(f))
       if (res.code === 0 && produced.length > 0) {
