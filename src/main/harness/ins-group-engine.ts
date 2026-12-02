@@ -82,6 +82,7 @@ import { parseReviewOutput } from '../swarm/swarm-coordinator'
 import { computeSessionTitle } from '@shared/session-title'
 import { ProjectManager } from '../workspace/project-manager'
 import { selectDeliverableAssets } from '../workspace/project-export'
+import { syncProjectScaffoldFiles } from '../workspace/project-scaffold-sync'
 import { buildSimpleDocxBuffer } from '../workspace/python-runner'
 import type { NovelCordisKernel } from './cordis-kernel'
 import { NovelToolExecutor } from './novel-tools-plugin'
@@ -4307,6 +4308,28 @@ export class InsGroupEngine {
       // ignore plan.md write errors if workspace already has custom permissions
     }
 
+    const syncScaffoldAtStage = (
+      stage: 'plan' | 'world' | 'outline' | 'draft',
+      overrides?: { worldText?: string; outlineText?: string; draftText?: string; draftRelPath?: string }
+    ) => {
+      try {
+        const synced = syncProjectScaffoldFiles({
+          projectRoot,
+          title,
+          mode,
+          subTemplate,
+          stage,
+          briefText: distilledBrief || executePrompt,
+          styleDirective: writerStyleDirective,
+          ...overrides
+        })
+        for (const rel of synced) changedFiles.add(rel)
+      } catch {
+        // scaffold sync is best-effort and must never fail the pipeline
+      }
+    }
+    syncScaffoldAtStage('plan')
+
     const firstTarget = worldArch ?? outlineArch ?? writer
     this.pushBoardMessage(session, {
       fromId: coordinator.id,
@@ -4652,6 +4675,7 @@ export class InsGroupEngine {
             body: cleanWorldText
           })
           changedFiles.add('规划/worldplan.md')
+          syncScaffoldAtStage('world', { worldText: cleanWorldText })
 
           const wEnd = Date.now()
           syncLiveStep(wTask.id, { status: 'completed', finishedAt: wEnd, durationMs: wEnd - wStart })
@@ -4691,6 +4715,7 @@ export class InsGroupEngine {
             r2Task: worldReview2Task,
             nextRoleTarget: stopAfterStage === 'world' ? coordinator : nextAfterWorld
           })
+          syncScaffoldAtStage('world', { worldText: cleanWorldText })
           if (stopAfterStage === 'world') {
             pushCoordinatorReceipt('已完成世界观审查（PASS），请验收确认后推进下一阶段。')
           } else {
@@ -4870,6 +4895,7 @@ export class InsGroupEngine {
             body: cleanOutlineText
           })
           changedFiles.add('规划/outlineplan.md')
+          syncScaffoldAtStage('outline', { outlineText: cleanOutlineText })
 
           const oEnd = Date.now()
           syncLiveStep(oTask.id, { status: 'completed', finishedAt: oEnd, durationMs: oEnd - oStart })
@@ -4908,6 +4934,7 @@ export class InsGroupEngine {
             r2Task: outlineReview2Task,
             nextRoleTarget: stopAfterStage === 'outline' ? coordinator : writer
           })
+          syncScaffoldAtStage('outline', { outlineText: cleanOutlineText })
           if (stopAfterStage === 'outline') {
             pushCoordinatorReceipt('已完成大纲审查（PASS），请验收确认后交由作者动笔。')
           } else if (runWriter) {
@@ -5052,6 +5079,7 @@ export class InsGroupEngine {
         writer.role
       )
       changedFiles.add(draftRelPath)
+      syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
       const draftEnd = Date.now()
       syncLiveStep(draftTask.id, {
         status: 'completed',
@@ -5221,6 +5249,7 @@ export class InsGroupEngine {
           writer.role
         )
         changedFiles.add(draftRelPath)
+        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
         const revEnd = Date.now()
         syncLiveStep(reviseStepId, {
           status: 'completed',
@@ -5381,6 +5410,7 @@ export class InsGroupEngine {
           writer.role
         )
         changedFiles.add(draftRelPath)
+        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
         const rev2End = Date.now()
         syncLiveStep(revise2StepId, {
           status: 'completed',
