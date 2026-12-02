@@ -1,6 +1,7 @@
 # 墨枢 · InkNexus Studio 外部本地 Agent 对接与模型刷新说明 (`AGENT_BRIDGE_README.md`)
 
 > 本文件专为外部 AI Agent（如 WorkBuddy 国内版/国际版、DSH / DeepSeek Harness、Qoder CLI、Codex CLI、Claude Code、Gemini CLI 或其他自定义本地助手）读取与自动修复本机探测而设计。
+> **若需同时自动匹配 CLI 路径与 API 供应商配置（含 `apiKeyEnv`、自动加密入库与默认模型切换），请一并阅读同目录的 [`AGENT_AUTO_CONFIG.md`](AGENT_AUTO_CONFIG.md)。**
 
 ---
 

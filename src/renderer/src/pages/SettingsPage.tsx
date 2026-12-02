@@ -315,6 +315,9 @@ export const SettingsPage: React.FC<{
     } else if (tab === 'agents' && !bridgePaths) {
       void window.inknexus.agents.getBridgePaths().then(setBridgePaths)
     } else if (tab === 'apis') {
+      if (!bridgePaths) {
+        void window.inknexus.agents.getBridgePaths().then(setBridgePaths)
+      }
       void window.inknexus.agents
         .getWebSearchConfig?.()
         .then((summary) => {
@@ -368,6 +371,22 @@ export const SettingsPage: React.FC<{
     const res = await window.inknexus.agents.launchLogin(agent)
     if (res.ok) toast.info(res.message)
     else toast.error(res.message)
+  }
+
+  const handlePickCliExecutable = async (agent: AgentBackendInfo) => {
+    try {
+      const res = await window.inknexus.agents.pickExecutable(agent.id)
+      if (res.canceled) return
+      if (res.agents) {
+        setLocalAgents(res.agents)
+      } else {
+        const list = await window.inknexus.agents.discover()
+        setLocalAgents(list)
+      }
+      toast.success(`已为「${agent.name}」绑定可执行文件：${res.executablePath}`)
+    } catch (err) {
+      toast.error(`绑定路径失败：${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   useEffect(() => {
@@ -1058,7 +1077,15 @@ export const SettingsPage: React.FC<{
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs">
                         <span className="text-text-muted">{agent.models.length} 个模型</span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handlePickCliExecutable(agent)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-text-secondary hover:border-accent hover:text-accent"
+                          >
+                            <FolderSearch className="h-3 w-3" />
+                            指定路径
+                          </button>
                           {agent.status === 'available' && agent.loginCommand && (
                             <button
                               type="button"
@@ -1090,7 +1117,19 @@ export const SettingsPage: React.FC<{
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h1 className="text-xl font-bold text-text-primary">API 供应商</h1>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const list = await window.inknexus.agents.listApis()
+                      setApiConfigs(list)
+                      toast.success('已同步配置文件并刷新 API 供应商列表')
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-border bg-surface-raised px-3 py-1.5 text-xs text-text-secondary hover:border-accent"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    同步自动配置
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleExportApiJson()}
@@ -1109,6 +1148,47 @@ export const SettingsPage: React.FC<{
                   </button>
                 </div>
               </div>
+
+              {(() => {
+                const repairPrompt = buildAgentBridgeRepairPrompt(bridgePaths)
+                return (
+                  <div className="glass-card flex flex-wrap items-center justify-between gap-2 border-accent/35 bg-accent-soft/20 px-4 py-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-text-primary">
+                        让外部 Agent 自动匹配 API / CLI 配置（AGENT_AUTO_CONFIG.md）
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[0.72rem] text-text-secondary">
+                        {bridgePaths?.autoConfigPath || 'AGENT_AUTO_CONFIG.md'}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (bridgePaths?.installDir) {
+                            void window.inknexus.projects.openFolder(bridgePaths.installDir)
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-text-secondary hover:border-accent hover:text-accent"
+                      >
+                        <FileText className="h-3 w-3" />
+                        打开配置手册目录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(repairPrompt)
+                          toast.success('已复制 Agent 自动配置提示词（支持 CLI + API）')
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-on-accent hover:bg-accent-hover"
+                      >
+                        <Copy className="h-3 w-3" />
+                        复制自动配置提示词
+                      </button>
+                    </div>
+                  </div>
+                )
+              })()}
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {apiConfigs.map((item) => (
@@ -2032,18 +2112,23 @@ export const SettingsPage: React.FC<{
                       )}
 
                       {isReadyPending && pendingAppUpdate ? (
-                        <div className="flex flex-wrap items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => void window.inknexus.updater.installPendingAndRelaunch()}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:opacity-95"
-                          >
-                            <RefreshCw className="h-3.5 w-3.5" />
-                            <span>点击重启并自动安装 v{pendingAppUpdate.version}</span>
-                          </button>
-                          <span className="text-xs text-text-muted">
-                            暂不重启时，已下载的安装包将在下次启动应用时自动安装
-                          </span>
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => void window.inknexus.updater.installPendingAndRelaunch()}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7855DA] to-[#684BD2] px-4 py-1.5 text-xs font-semibold text-white shadow-xs hover:opacity-95"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>点击重启并覆盖更新 v{pendingAppUpdate.version}</span>
+                            </button>
+                            <span className="text-xs text-text-muted">
+                              暂不重启时，已下载的安装包将在下次启动应用时自动覆盖安装
+                            </span>
+                          </div>
+                          <div className="text-[0.72rem] text-text-muted">
+                            覆盖更新会自动清理旧版本程序文件与安装包，完整保留你的全部作品（Contents）、自定义技能（skills）与用户配置。
+                          </div>
                         </div>
                       ) : shownUpdate.hasUpdate && shownUpdate.downloadUrl && shownUpdate.assetName ? (
                         <div className="space-y-2">
@@ -2054,17 +2139,16 @@ export const SettingsPage: React.FC<{
                               onClick={async () => {
                                 setAppUpdateDownloadState('downloading', {
                                   percent: 5,
-                                  label: '正在连接下载安装包...'
+                                  label: '正在下载并准备覆盖更新...'
                                 })
                                 try {
-                                  const downloaded = await window.inknexus.updater.downloadUpdate({
-                                    version: shownUpdate.latestVersion,
-                                    downloadUrl: shownUpdate.downloadUrl!,
-                                    assetName: shownUpdate.assetName!
-                                  })
-                                  setPendingAppUpdate(downloaded)
+                                  await window.inknexus.updater.downloadAndInstall(
+                                    shownUpdate.downloadUrl!,
+                                    shownUpdate.assetName!,
+                                    shownUpdate.latestVersion
+                                  )
                                   toast.success(
-                                    `v${downloaded.version} 已下载完成，可点击重启安装，或下次打开时自动安装`
+                                    `v${shownUpdate.latestVersion} 下载完成，正在自动重启并覆盖安装，旧版本文件将自动清理`
                                   )
                                 } catch (err) {
                                   setAppUpdateDownloadState('error', null)
@@ -2075,7 +2159,7 @@ export const SettingsPage: React.FC<{
                             >
                               <Download className="h-3.5 w-3.5" />
                               <span>
-                                {isDownloading ? '正在后台下载...' : `下载新版 ${shownUpdate.assetName}`}
+                                {isDownloading ? '正在下载覆盖包...' : `立即覆盖更新 v${shownUpdate.latestVersion}`}
                               </span>
                             </button>
                             <button
@@ -2090,6 +2174,9 @@ export const SettingsPage: React.FC<{
                               <ExternalLink className="h-3.5 w-3.5" />
                               <span>浏览器手动下载</span>
                             </button>
+                          </div>
+                          <div className="text-[0.72rem] text-text-muted">
+                            覆盖更新会自动清理旧版本程序文件与安装包，完整保留你的全部作品（Contents）、自定义技能（skills）与用户配置。
                           </div>
                           {appUpdateDownloadStatus === 'error' && (
                             <div className="text-xs text-danger">

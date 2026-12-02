@@ -39,6 +39,7 @@ interface CrewSwarmPanelProps {
   onSwitchMemberModel: (memberId: string, selection: AgentSelection) => Promise<void> | void
   onInterruptMember: (memberId: string) => Promise<void> | void
   onResumePausedWorkflow?: () => Promise<void> | void
+  onRetryFailedMember?: (memberId: string) => Promise<void> | void
 }
 
 const ROLE_LABELS: Record<SwarmMemberRole, string> = {
@@ -151,7 +152,8 @@ export const CrewSwarmPanel: React.FC<CrewSwarmPanelProps> = React.memo(({
   onSendToMember,
   onSwitchMemberModel,
   onInterruptMember,
-  onResumePausedWorkflow
+  onResumePausedWorkflow,
+  onRetryFailedMember
 }) => {
   const localAgents = useStudioStore((s) => s.localAgents)
   const panelRef = useRef<HTMLElement>(null)
@@ -380,6 +382,15 @@ export const CrewSwarmPanel: React.FC<CrewSwarmPanelProps> = React.memo(({
                       </div>
                     )}
 
+                    {member.state === 'error' && member.lastError && (
+                      <div
+                        title={member.lastError}
+                        className="mt-1.5 line-clamp-2 rounded-lg border border-danger/30 bg-danger-soft/60 px-2 py-1 text-[0.7rem] leading-snug text-danger"
+                      >
+                        异常：{member.lastError}
+                      </div>
+                    )}
+
                     {(session?.activeTimers ?? []).some((t) => t.memberId === member.id) && (
                       <div className="mt-1 flex flex-wrap gap-1">
                         {(session?.activeTimers ?? [])
@@ -444,6 +455,25 @@ export const CrewSwarmPanel: React.FC<CrewSwarmPanelProps> = React.memo(({
                             >
                               <PlayCircle className="h-2.5 w-2.5 shrink-0" />
                               继续
+                            </button>
+                          )}
+                        {member.state === 'error' &&
+                          onRetryFailedMember &&
+                          (session?.messages ?? []).some(
+                            (m) =>
+                              m.recoveryCard?.status === 'pending' &&
+                              (m.recoveryCard.failedMemberId === member.id ||
+                                m.recoveryCard.failedMemberRole === member.role)
+                          ) && (
+                            <button
+                              type="button"
+                              data-testid="crew-member-retry-btn"
+                              title="从断点重试当前环节"
+                              onClick={() => void onRetryFailedMember(member.id)}
+                              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg bg-amber-500/15 px-1.5 py-0.5 text-[0.72rem] font-medium text-amber-700 hover:bg-amber-500 hover:text-white dark:text-amber-200"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5 shrink-0" />
+                              重试
                             </button>
                           )}
                       </div>

@@ -17,6 +17,7 @@ import type {
   ZipImportPreview
 } from '@shared/types'
 import { AppDataStore, copyDirRecursiveSync } from '../storage/appdata-store'
+import { buildPythonEnvWithDeps, findRealPython } from '../installer/windows-env-setup'
 import { CATEGORY_FOLDER_MAP, ProjectManager } from './project-manager'
 
 const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-' })
@@ -44,19 +45,62 @@ const GENERIC_PARENT_FOLDERS = new Set([
 
 const BLOCKED_EXECUTABLE_EXTS = new Set(['.exe', '.bat', '.cmd', '.ps1', '.sh', '.msi', '.dll', '.com', '.vbs', '.scr'])
 
+function decodePdfLiteralString(raw: string): string {
+  return raw
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\([()\\])/g, '$1')
+    .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)))
+}
+
+function decodePdfHexString(hex: string): string {
+  const clean = hex.replace(/\s+/g, '')
+  if (!clean) return ''
+  const padded = clean.length % 2 === 0 ? clean : `${clean}0`
+  const bytes = Buffer.from(padded, 'hex')
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = ''
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1])
+    }
+    return out
+  }
+  return bytes.toString('utf8').replace(/\0/g, '')
+}
+
 function extractPdfTextPureJs(filePath: string): string {
   const buf = fs.readFileSync(filePath)
   const rawLatin = buf.toString('latin1')
   const texts: string[] = []
 
   const extractStringOps = (chunk: string) => {
-    const ops = chunk.match(/\(([^()]*)\)\s*Tj|\[([^\]]+)\]\s*TJ/g)
+    const ops = chunk.match(/\((?:\\.|[^()\\])*\)\s*(?:Tj|'|")|<[0-9A-Fa-f\s]+>\s*Tj|\[(?:[^\[\]]*)\]\s*TJ/g)
     if (!ops) return
     for (const op of ops) {
-      const matches = op.match(/\(([^()]*)\)/g)
-      if (!matches) continue
-      const line = matches.map((m) => m.slice(1, -1).replace(/\\([()\\])/g, '$1')).join('')
-      if (line.trim()) texts.push(line.trim())
+      if (op.endsWith('TJ')) {
+        const parts: string[] = []
+        const tokenRe = /\(((?:\\.|[^()\\])*)\)|<([0-9A-Fa-f\s]+)>/g
+        let tm: RegExpExecArray | null
+        while ((tm = tokenRe.exec(op)) !== null) {
+          if (tm[1] !== undefined) parts.push(decodePdfLiteralString(tm[1]))
+          else if (tm[2] !== undefined) parts.push(decodePdfHexString(tm[2]))
+        }
+        const line = parts.join('')
+        if (line.trim()) texts.push(line.trim())
+        continue
+      }
+      const litMatch = op.match(/^\(((?:\\.|[^()\\])*)\)/)
+      if (litMatch?.[1] !== undefined) {
+        const line = decodePdfLiteralString(litMatch[1])
+        if (line.trim()) texts.push(line.trim())
+        continue
+      }
+      const hexMatch = op.match(/^<([0-9A-Fa-f\s]+)>/)
+      if (hexMatch?.[1] !== undefined) {
+        const line = decodePdfHexString(hexMatch[1])
+        if (line.trim()) texts.push(line.trim())
+      }
     }
   }
 
@@ -66,7 +110,7 @@ function extractPdfTextPureJs(filePath: string): string {
   while ((m = streamRegex.exec(rawLatin)) !== null) {
     try {
       const rawStream = Buffer.from(m[1], 'latin1')
-      const inflated = zlib.inflateSync(rawStream).toString('utf8')
+      const inflated = zlib.inflateSync(rawStream).toString('latin1')
       extractStringOps(inflated)
     } catch {
       // ignore non-deflate or image streams
@@ -111,7 +155,7 @@ sys.stdout.write("\\n\\n".join(text_parts))
           timeout: 25000,
           windowsHide: true,
           maxBuffer: 16 * 1024 * 1024,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+          env: buildPythonEnvWithDeps(process.env)
         },
         (err, stdout, stderr) => {
           if (err) {
@@ -123,14 +167,18 @@ sys.stdout.write("\\n\\n".join(text_parts))
       )
     })
 
-  return runPy('python', [])
-    .catch(() => runPy('py', ['-3']))
-    .catch(() => runPy('python3', []))
-    .catch((err) => {
+  const realPy = findRealPython()
+  if (realPy) {
+    return runPy(realPy.cmd, realPy.prefixArgs).catch((err) => {
       const fallback = extractPdfTextPureJs(filePath)
       if (fallback.trim()) return fallback
       throw err
     })
+  }
+
+  const fallback = extractPdfTextPureJs(filePath)
+  if (fallback.trim()) return Promise.resolve(fallback)
+  return Promise.reject(new Error('未检测到可用 Python PDF 解析依赖（fitz/pypdf），且内置纯 JS 引擎未在 PDF 中检测到文本流'))
 }
 
 export function guessFileRole(fileName: string, previewText: string): ImportFileRole {

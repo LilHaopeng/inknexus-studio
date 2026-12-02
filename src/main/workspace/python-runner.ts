@@ -1,34 +1,16 @@
-import { execFileSync, spawn } from 'child_process'
+import { spawn } from 'child_process'
 import fs from 'fs'
-import os from 'os'
 import path from 'path'
 import zlib from 'zlib'
 import type { CreationMode, LintIssue, LintReport, SkillId } from '@shared/types'
 import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
+import { buildPythonEnvWithDeps, findRealPython } from '../installer/windows-env-setup'
 import { SkillLoader } from '../orchestrator/skill-loader'
 
 function findPython(): { cmd: string; prefixArgs: string[] } | null {
-  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
-  const probes: Array<{ cmd: string; prefixArgs: string[] }> = [
-    { cmd: 'python', prefixArgs: [] },
-    { cmd: 'py', prefixArgs: ['-3'] },
-    { cmd: 'python3', prefixArgs: [] },
-    { cmd: 'C:\\Python314\\python.exe', prefixArgs: [] },
-    { cmd: 'C:\\Python313\\python.exe', prefixArgs: [] },
-    { cmd: 'C:\\Python312\\python.exe', prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python313', 'python.exe'), prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python312', 'python.exe'), prefixArgs: [] },
-    { cmd: path.join(localApp, 'Programs', 'Python', 'Python311', 'python.exe'), prefixArgs: [] }
-  ]
-
-  for (const probe of probes) {
-    if (path.isAbsolute(probe.cmd) && !fs.existsSync(probe.cmd)) continue
-    try {
-      execFileSync(probe.cmd, [...probe.prefixArgs, '--version'], { windowsHide: true, timeout: 2500, stdio: 'ignore' })
-      return probe
-    } catch {
-      // try next candidate
-    }
+  const detected = findRealPython()
+  if (detected) {
+    return { cmd: detected.cmd, prefixArgs: detected.prefixArgs }
   }
   return null
 }
@@ -275,7 +257,7 @@ export class PythonRunner {
     return new Promise((resolve) => {
       const child = spawn(this.pythonExe!.cmd, [...this.pythonExe!.prefixArgs, scriptPath, ...args], {
         cwd: cwd || path.dirname(scriptPath),
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+        env: buildPythonEnvWithDeps(process.env),
         windowsHide: true
       })
       let stdout = ''

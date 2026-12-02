@@ -144,7 +144,7 @@ export class MemberWatchdog {
   private triggered = false
 
   constructor(opts: MemberWatchdogOptions) {
-    this.idleTimeoutMs = opts.idleTimeoutMs ?? 90_000
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? 240_000
     this.maxThinkingCharsWithoutText = opts.maxThinkingCharsWithoutText ?? 0
     this.checkIntervalMs = opts.checkIntervalMs ?? 2_000
     this.onAnomaly = opts.onAnomaly
