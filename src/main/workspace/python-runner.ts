@@ -6,6 +6,7 @@ import type { CreationMode, LintIssue, LintReport, SkillId } from '@shared/types
 import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
 import { buildPythonEnvWithDeps, findRealPython } from '../installer/windows-env-setup'
 import { SkillLoader } from '../orchestrator/skill-loader'
+import { isSubstantiveExportFile } from './project-export'
 
 function findPython(): { cmd: string; prefixArgs: string[] } | null {
   const detected = findRealPython()
@@ -172,6 +173,7 @@ function collectChapterFiles(projectRoot: string, mode: CreationMode): Array<{ h
       const full = path.join(dir, ent.name)
       if (seen.has(full.toLowerCase())) continue
       seen.add(full.toLowerCase())
+      if (!isSubstantiveExportFile(full)) continue
       const raw = fs.readFileSync(full, 'utf8')
       const clean = stripAgentMarkupForDisplay(raw)
       const heading = ent.name.replace(/\.(md|txt)$/i, '')
@@ -409,10 +411,11 @@ export class PythonRunner {
   async exportSelectedAssets(params: {
     projectRoot: string
     title: string
-    category: 'world' | 'outline' | 'prose'
+    category: 'world' | 'outline' | 'prose' | 'mixed'
     relPaths: string[]
     mergeMode: 'merged' | 'separate'
     outputDir?: string
+    preferredFileName?: string
   }): Promise<{ ok: boolean; outputFiles: string[]; outputDir: string; message: string }> {
     const resolvedRoot = path.resolve(params.projectRoot)
     const deliveryDir = params.outputDir?.trim()
@@ -470,7 +473,10 @@ export class PythonRunner {
 
     let outFileName = `《${safeTitle}》_导出.docx`
     let docTitle = params.title
-    if (params.category === 'world') {
+    if (params.category === 'mixed') {
+      outFileName = `《${safeTitle}》_交付.docx`
+      docTitle = `《${params.title}》世界观与大纲交付稿`
+    } else if (params.category === 'world') {
       outFileName = `《${safeTitle}》_世界观设定集.docx`
       docTitle = `《${params.title}》世界观设定集`
     } else if (params.category === 'outline') {
@@ -483,6 +489,9 @@ export class PythonRunner {
     } else {
       outFileName = `《${safeTitle}》_精选正文(${sections.length}章).docx`
       docTitle = `《${params.title}》精选正文`
+    }
+    if (params.preferredFileName?.trim()) {
+      outFileName = params.preferredFileName.trim()
     }
 
     const outPath = path.join(deliveryDir, outFileName)

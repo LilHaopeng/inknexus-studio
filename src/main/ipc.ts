@@ -47,7 +47,9 @@ import { PythonRunner } from './workspace/python-runner'
 import {
   exportProjectEnhanced,
   inspectProjectExportAvailability,
-  scanExportableAssets
+  isSubstantiveExportFile,
+  scanExportableAssets,
+  selectDeliverableAssets
 } from './workspace/project-export'
 import { AgentDiscoveryService, saveCustomAgentExecutable, syncAgentAutoConfigApis } from './bridge/discovery'
 import { CliSubprocessRunner } from './bridge/cli-adapters'
@@ -215,60 +217,44 @@ export class StudioRuntime {
         this.skillLoader.loadStageReviewStandardsMarkdown(stage, mode, subTemplate),
       exportDeliverableDocx: async ({ projectRoot, title, mode, deliveredFiles }) => {
         try {
-          const assets = scanExportableAssets(projectRoot)
-          const proseAssets = assets.filter((f) => f.category === 'prose')
-          let outPath: string | undefined
-          let chapterCount = 0
-          let wordCount = 0
+          const selected = selectDeliverableAssets(projectRoot, deliveredFiles)
+          if (selected.files.length === 0) return null
 
-          if (proseAssets.length > 0) {
-            const exported = await this.pythonRunner.exportProject({
-              projectRoot,
-              title,
-              mode,
-              format: 'docx'
-            })
-            outPath = exported.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
-            chapterCount = proseAssets.length
-            wordCount = proseAssets.reduce((sum, item) => {
-              try {
-                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
-              } catch {
-                return sum
-              }
-            }, 0)
+          const safeTitle = title.trim().replace(/[\\/:*?"<>|]/g, '_') || path.basename(projectRoot)
+          const preferredFileName = `《${safeTitle}》_交付.docx`
+          let outPath: string | undefined
+
+          if (selected.category === 'prose') {
+            const allProseFiles = scanExportableAssets(projectRoot).filter((f) => f.category === 'prose')
+            const allProseSubstantive =
+              allProseFiles.length > 0 && allProseFiles.every((f) => isSubstantiveExportFile(f.absPath))
+            if (allProseSubstantive) {
+              const exported = await this.pythonRunner.exportProject({
+                projectRoot,
+                title,
+                mode,
+                format: 'docx'
+              })
+              outPath = exported.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
+            }
           }
 
           if (!outPath) {
-            const category: 'world' | 'outline' | 'prose' =
-              proseAssets.length > 0
-                ? 'prose'
-                : assets.some((f) => f.category === 'outline')
-                  ? 'outline'
-                  : 'world'
-            const matched = assets.filter((f) => f.category === category)
-            const relPaths = matched.length > 0 ? matched.map((f) => f.relPath) : deliveredFiles
-            if (relPaths.length === 0) return null
             const res = await this.pythonRunner.exportSelectedAssets({
               projectRoot,
               title,
-              category,
-              relPaths,
-              mergeMode: 'merged'
+              category: selected.category,
+              relPaths: selected.files.map((f) => f.relPath),
+              mergeMode: 'merged',
+              preferredFileName
             })
             outPath = res.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
-            chapterCount = relPaths.length
-            wordCount = matched.reduce((sum, item) => {
-              try {
-                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
-              } catch {
-                return sum
-              }
-            }, 0)
           }
 
           if (!outPath || !fs.existsSync(outPath)) return null
           const stat = fs.statSync(outPath)
+          const chapterCount = selected.files.length
+          const wordCount = selected.files.reduce((sum, item) => sum + item.wordCount, 0)
           const payload: DocxDeliverablePayload = {
             filePath: outPath,
             fileName: path.basename(outPath),
