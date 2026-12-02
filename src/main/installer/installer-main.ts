@@ -1,9 +1,11 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { execFile, spawn } from 'child_process'
 import nodeFs from 'fs'
+import iconv from 'iconv-lite'
 import { createRequire } from 'module'
 import os from 'os'
 import path from 'path'
+import { prepareWindowsEnvironment } from './windows-env-setup'
 
 function getRawFs(): typeof nodeFs {
   const modName = 'original-fs'
@@ -40,6 +42,7 @@ export interface InstallProgressEvent {
 export interface PerformInstallOptions {
   payloadDir: string
   installDir: string
+  previousInstallDir?: string
   createDesktopShortcut: boolean
   createStartMenuShortcut: boolean
   launchOnStartup: boolean
@@ -127,10 +130,45 @@ export function inspectInstallDir(
 
 function runRegCommand(args: string[]): Promise<{ code: number; stdout: string }> {
   return new Promise((resolve) => {
-    execFile('reg.exe', args, { windowsHide: true }, (err, stdout) => {
-      resolve({ code: err ? 1 : 0, stdout: stdout?.toString() ?? '' })
+    execFile('reg.exe', args, { windowsHide: true, encoding: 'buffer' }, (err, stdoutBuf) => {
+      const buf = Buffer.isBuffer(stdoutBuf) ? stdoutBuf : Buffer.from(stdoutBuf ?? '')
+      let stdout = buf.toString('utf8')
+      if (process.platform === 'win32' && stdout.includes('\uFFFD')) {
+        stdout = iconv.decode(buf, 'cp936')
+      }
+      resolve({ code: err ? 1 : 0, stdout })
     })
   })
+}
+
+async function queryWindowsRegValue(regKey: string, valueName: string): Promise<string | undefined> {
+  if (process.platform === 'win32') {
+    const psKey = regKey
+      .replace(/^HKCU\\/i, 'Registry::HKEY_CURRENT_USER\\')
+      .replace(/^HKLM\\/i, 'Registry::HKEY_LOCAL_MACHINE\\')
+    const ps = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; if (Test-Path -LiteralPath '${psKey.replace(/'/g, "''")}') { (Get-ItemProperty -LiteralPath '${psKey.replace(/'/g, "''")}' -Name '${valueName.replace(/'/g, "''")}' -ErrorAction SilentlyContinue).'${valueName.replace(/'/g, "''")}' }`
+    const psVal = await new Promise<string | undefined>((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-Command', ps],
+        { windowsHide: true, timeout: 4000, encoding: 'utf8' },
+        (err, stdout) => {
+          if (err) {
+            resolve(undefined)
+            return
+          }
+          const cleaned = (stdout || '').trim()
+          resolve(cleaned || undefined)
+        }
+      )
+    })
+    if (psVal) return psVal
+  }
+  const res = await runRegCommand(['query', regKey, '/v', valueName])
+  if (res.code !== 0) return undefined
+  const re = new RegExp(`${valueName}\\s+REG_\\w+\\s+(.+)`)
+  const match = res.stdout.match(re)
+  return match?.[1]?.trim() || undefined
 }
 
 function copyDirSync(src: string, dest: string): void {
@@ -175,19 +213,10 @@ export async function detectExistingInstall(
   // 1. HKCU / HKLM Windows Uninstall registry (skipped when testing with an isolated appDataRoot)
   if (!isCustomAppDataRoot) {
     for (const regKey of [REG_UNINSTALL_KEY, REG_HKLM_UNINSTALL_KEY]) {
-      const locRes = await runRegCommand(['query', regKey, '/v', 'InstallLocation'])
-      if (locRes.code === 0) {
-        const match = locRes.stdout.match(/InstallLocation\s+REG_SZ\s+(.+)/)
-        const regDir = match?.[1]?.trim()
-        if (regDir) {
-          let regVer: string | undefined
-          const verRes = await runRegCommand(['query', regKey, '/v', 'DisplayVersion'])
-          if (verRes.code === 0) {
-            const vm = verRes.stdout.match(/DisplayVersion\s+REG_SZ\s+(.+)/)
-            if (vm?.[1]?.trim()) regVer = vm[1].trim()
-          }
-          candidates.push({ dir: regDir, hintVersion: regVer })
-        }
+      const regDir = await queryWindowsRegValue(regKey, 'InstallLocation')
+      if (regDir) {
+        const regVer = await queryWindowsRegValue(regKey, 'DisplayVersion')
+        candidates.push({ dir: regDir, hintVersion: regVer })
       }
     }
   }
@@ -315,9 +344,16 @@ function killRunningInstanceInDir(installDir: string): Promise<void> {
       resolve()
       return
     }
-    const ps = `Get-Process | Where-Object { $_.Path -eq '${targetExe.replace(/'/g, "''")}' } | Stop-Process -Force -ErrorAction SilentlyContinue`
-    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 6000 }, () => {
-      setTimeout(resolve, 350)
+    const escapedExe = targetExe.replace(/'/g, "''")
+    const ps = [
+      `Get-Process | Where-Object { $_.Path -eq '${escapedExe}' } | Stop-Process -Force -ErrorAction SilentlyContinue;`,
+      `for ($i = 0; $i -lt 20; $i++) {`,
+      `  if (-not (Get-Process | Where-Object { $_.Path -eq '${escapedExe}' })) { break }`,
+      `  Start-Sleep -Milliseconds 200`,
+      `}`
+    ].join(' ')
+    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 7000 }, () => {
+      setTimeout(resolve, 250)
     })
   })
 }
@@ -356,14 +392,280 @@ export async function launchInstalledExecutable(
   }
 }
 
+function normalizeRelPath(relPath: string): string {
+  return relPath
+    .replace(/\\/g, '/')
+    .replace(/^\.?\//, '')
+    .replace(/\/+$/, '')
+    .toLowerCase()
+}
+
+export function isProtectedUserRelativePath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath)
+  if (!norm) return true
+  const protectedPrefixes = [
+    'contents',
+    'skills',
+    'custom-agents.json',
+    'api-auto-config.json',
+    'resources/py-deps',
+    'resources/python'
+  ]
+  return protectedPrefixes.some((p) => norm === p || norm.startsWith(`${p}/`))
+}
+
+function tryUnlinkFileSafe(absPath: string): boolean {
+  if (!fs.existsSync(absPath)) return false
+  try {
+    fs.chmodSync(absPath, 0o666)
+  } catch {
+    // ignore permission reset error
+  }
+  try {
+    fs.unlinkSync(absPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function pruneEmptySubdirs(rootSubdir: string, installDir: string, removedDirs: string[]): void {
+  if (!fs.existsSync(rootSubdir)) return
+  let entries: nodeFs.Dirent[] = []
+  try {
+    entries = fs.readdirSync(rootSubdir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue
+    const full = path.join(rootSubdir, ent.name)
+    const rel = path.relative(installDir, full)
+    if (isProtectedUserRelativePath(rel)) continue
+    pruneEmptySubdirs(full, installDir, removedDirs)
+    try {
+      if (fs.readdirSync(full).length === 0) {
+        fs.rmdirSync(full)
+        removedDirs.push(normalizeRelPath(rel))
+      }
+    } catch {
+      // ignore non-empty or locked dir
+    }
+  }
+  const topRel = path.relative(installDir, rootSubdir)
+  if (topRel && !isProtectedUserRelativePath(topRel)) {
+    try {
+      if (fs.readdirSync(rootSubdir).length === 0) {
+        fs.rmdirSync(rootSubdir)
+        removedDirs.push(normalizeRelPath(topRel))
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function cleanupPreviousVersionArtifacts(params: {
+  installDir: string
+  newPayloadRelPaths: string[]
+  previousManifestRelPaths?: string[]
+  previousInstallDirs?: string[]
+}): { removedFiles: string[]; removedDirs: string[] } {
+  const cleanInstallDir = path.resolve(params.installDir)
+  const removedFiles: string[] = []
+  const removedDirs: string[] = []
+  const keepSet = new Set<string>(
+    [
+      ...params.newPayloadRelPaths,
+      'resources/install-version.json',
+      'resources/install-manifest.json',
+      'agent_bridge_readme.md',
+      'agent_auto_config.md'
+    ].map((p) => normalizeRelPath(p))
+  )
+
+  const recordRemovedFile = (absPath: string, labelPath?: string) => {
+    if (tryUnlinkFileSafe(absPath)) {
+      removedFiles.push(labelPath ?? normalizeRelPath(path.relative(cleanInstallDir, absPath)))
+    }
+  }
+
+  // 1. Delete files listed in the prior version's install-manifest that no longer exist in the new payload
+  for (const prevRel of params.previousManifestRelPaths ?? []) {
+    const norm = normalizeRelPath(prevRel)
+    if (!norm || keepSet.has(norm) || isProtectedUserRelativePath(norm)) continue
+    recordRemovedFile(path.join(cleanInstallDir, ...norm.split('/')), norm)
+  }
+
+  // 2. Clean leftover old runtime binaries, .bak backups, and obsolete resources inside installDir
+  const isObsoleteAppRuntimeFile = (relNorm: string, baseLower: string): boolean => {
+    if (!relNorm || keepSet.has(relNorm) || isProtectedUserRelativePath(relNorm)) return false
+    if (baseLower.endsWith('.bak') || baseLower === 'uninstall.cmd') return true
+    if (/\.(dll|pak|bin|dat|asar)$/i.test(baseLower)) return true
+    if (/^(inknexus|墨枢.*|uninstall.*)\.exe$/i.test(baseLower)) return true
+    return false
+  }
+
+  for (const relSub of ['', 'resources', 'locales', 'swiftshader']) {
+    const scanDir = relSub ? path.join(cleanInstallDir, relSub) : cleanInstallDir
+    if (!fs.existsSync(scanDir)) continue
+    let entries: nodeFs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(scanDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      const full = path.join(scanDir, ent.name)
+      const relNorm = normalizeRelPath(path.relative(cleanInstallDir, full))
+      if (isProtectedUserRelativePath(relNorm)) continue
+      if (ent.isFile()) {
+        if (isObsoleteAppRuntimeFile(relNorm, ent.name.toLowerCase())) {
+          recordRemovedFile(full, relNorm)
+        }
+      } else if (ent.isDirectory() && relNorm === 'resources/app.asar.unpacked' && !keepSet.has(relNorm)) {
+        try {
+          fs.rmSync(full, { recursive: true, force: true })
+          removedDirs.push(relNorm)
+        } catch {
+          // ignore locked dir
+        }
+      }
+    }
+  }
+
+  // Delete obsolete runtime files nested inside non-protected manifest subdirectories (e.g. swiftshader/*)
+  for (const relSub of ['resources', 'locales', 'swiftshader']) {
+    pruneEmptySubdirs(path.join(cleanInstallDir, relSub), cleanInstallDir, removedDirs)
+  }
+
+  // 3. Clean previous distinct install directory app binaries while preserving Contents/, skills/, and user files
+  const seenPrev = new Set<string>([cleanInstallDir.toLowerCase()])
+  for (const rawOldDir of params.previousInstallDirs ?? []) {
+    if (!rawOldDir?.trim()) continue
+    const oldDir = path.resolve(rawOldDir)
+    const oldKey = oldDir.toLowerCase()
+    if (seenPrev.has(oldKey) || !fs.existsSync(oldDir)) continue
+    seenPrev.add(oldKey)
+
+    const looksLikeInkNexusDir =
+      fs.existsSync(path.join(oldDir, APP_EXE_NAME)) ||
+      fs.existsSync(path.join(oldDir, 'resources', 'app.asar')) ||
+      fs.existsSync(path.join(oldDir, 'resources', 'install-manifest.json'))
+    if (!looksLikeInkNexusDir) continue
+
+    let oldEntries: nodeFs.Dirent[] = []
+    try {
+      oldEntries = fs.readdirSync(oldDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of oldEntries) {
+      const full = path.join(oldDir, ent.name)
+      const relNorm = normalizeRelPath(ent.name)
+      if (isProtectedUserRelativePath(relNorm)) continue
+      const lower = ent.name.toLowerCase()
+      if (ent.isFile()) {
+        if (
+          /\.(dll|pak|bin|dat|exe|bak|cmd|html|txt)$/i.test(lower) ||
+          lower === 'agent_bridge_readme.md' ||
+          lower === 'agent_auto_config.md'
+        ) {
+          recordRemovedFile(full, full)
+        }
+      } else if (ent.isDirectory()) {
+        if (lower === 'locales' || lower === 'swiftshader') {
+          try {
+            fs.rmSync(full, { recursive: true, force: true })
+            removedDirs.push(full)
+          } catch {
+            // ignore
+          }
+        } else if (lower === 'resources') {
+          let resEntries: nodeFs.Dirent[] = []
+          try {
+            resEntries = fs.readdirSync(full, { withFileTypes: true })
+          } catch {
+            resEntries = []
+          }
+          for (const re of resEntries) {
+            const resFull = path.join(full, re.name)
+            const resRelNorm = normalizeRelPath(path.join('resources', re.name))
+            if (isProtectedUserRelativePath(resRelNorm)) continue
+            if (re.isFile()) {
+              recordRemovedFile(resFull, resFull)
+            } else if (re.isDirectory() && ['skills', 'app.asar.unpacked'].includes(re.name.toLowerCase())) {
+              try {
+                fs.rmSync(resFull, { recursive: true, force: true })
+                removedDirs.push(resFull)
+              } catch {
+                // ignore
+              }
+            }
+          }
+          try {
+            if (fs.readdirSync(full).length === 0) {
+              fs.rmdirSync(full)
+              removedDirs.push(full)
+            }
+          } catch {
+            // ignore non-empty (e.g. py-deps preserved)
+          }
+        }
+      }
+    }
+    try {
+      if (fs.readdirSync(oldDir).length === 0) {
+        fs.rmdirSync(oldDir)
+        removedDirs.push(oldDir)
+      }
+    } catch {
+      // keep non-empty dir containing user Contents / skills / notes
+    }
+  }
+
+  return { removedFiles, removedDirs }
+}
+
 export async function performInstall(opts: PerformInstallOptions): Promise<{ installDir: string; installedExe: string }> {
   const emit = opts.onProgress ?? (() => {})
   const version = opts.appVersion || '2.0.0'
   const cleanInstallDir = path.resolve(opts.installDir)
 
+  const prevDirsToClean: string[] = []
+  if (opts.previousInstallDir?.trim()) {
+    prevDirsToClean.push(path.resolve(opts.previousInstallDir))
+  }
+  if (!opts.skipSystemRegistration) {
+    try {
+      const detected = await detectExistingInstall(version)
+      if (detected.found && path.resolve(detected.installDir).toLowerCase() !== cleanInstallDir.toLowerCase()) {
+        prevDirsToClean.push(path.resolve(detected.installDir))
+      }
+    } catch {
+      // ignore detection fallback
+    }
+  }
+
   emit({ step: 'prepare', percent: 4, label: '正在准备安装环境与检查目标目录...' })
   await killRunningInstanceInDir(cleanInstallDir)
+  for (const oldDir of prevDirsToClean) {
+    await killRunningInstanceInDir(oldDir)
+  }
   fs.mkdirSync(cleanInstallDir, { recursive: true })
+
+  let previousManifestRelPaths: string[] = []
+  const prevManifestPath = path.join(cleanInstallDir, 'resources', 'install-manifest.json')
+  if (fs.existsSync(prevManifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(prevManifestPath, 'utf8')) as { files?: string[] }
+      if (Array.isArray(parsed.files)) {
+        previousManifestRelPaths = parsed.files
+      }
+    } catch {
+      // ignore malformed prior manifest
+    }
+  }
 
   const { files, totalBytes } = computePayloadStats(opts.payloadDir)
   if (files.length === 0) {
@@ -415,6 +717,37 @@ export async function performInstall(opts: PerformInstallOptions): Promise<{ ins
     )
   } catch {
     // ignore metadata write issue if directory is constrained
+  }
+
+  emit({ step: 'configure', percent: 86, label: '正在清理旧版本程序文件（保留用户配置与作品）...' })
+  try {
+    cleanupPreviousVersionArtifacts({
+      installDir: cleanInstallDir,
+      newPayloadRelPaths: files.map((f) => f.rel),
+      previousManifestRelPaths,
+      previousInstallDirs: prevDirsToClean
+    })
+  } catch {
+    // non-fatal cleanup error
+  }
+
+  try {
+    fs.mkdirSync(path.join(cleanInstallDir, 'resources'), { recursive: true })
+    fs.writeFileSync(
+      path.join(cleanInstallDir, 'resources', 'install-manifest.json'),
+      JSON.stringify(
+        {
+          version,
+          updatedAt: Date.now(),
+          files: files.map((f) => f.rel.replace(/\\/g, '/'))
+        },
+        null,
+        2
+      ),
+      'utf8'
+    )
+  } catch {
+    // ignore manifest write issue if directory is constrained
   }
 
   if (!opts.skipSystemRegistration) {
@@ -503,14 +836,23 @@ export async function performInstall(opts: PerformInstallOptions): Promise<{ ins
       await runRegCommand(['delete', REG_RUN_KEY, '/v', 'InkNexusStudio', '/f'])
     }
 
-    // Ensure external-agent bridge guide sits directly in installation root and Contents workspace exists
-    const readmeSrc = path.join(opts.payloadDir, 'resources', 'AGENT_BRIDGE_README.md')
-    const readmeDest = path.join(cleanInstallDir, 'AGENT_BRIDGE_README.md')
-    if (fs.existsSync(readmeSrc)) {
-      try {
-        fs.copyFileSync(readmeSrc, readmeDest)
-      } catch {
-        // ignore non-fatal doc copy issue
+    // Ensure external-agent bridge & auto-config guides sit in installation root and AppData
+    const appDataRoot = getAppDataInstallRoot()
+    for (const docName of ['AGENT_BRIDGE_README.md', 'AGENT_AUTO_CONFIG.md']) {
+      const docSrc = path.join(opts.payloadDir, 'resources', docName)
+      const docDest = path.join(cleanInstallDir, docName)
+      if (fs.existsSync(docSrc)) {
+        try {
+          fs.copyFileSync(docSrc, docDest)
+        } catch {
+          // ignore non-fatal doc copy issue
+        }
+        try {
+          fs.mkdirSync(appDataRoot, { recursive: true })
+          fs.copyFileSync(docSrc, path.join(appDataRoot, docName))
+        } catch {
+          // ignore non-fatal AppData doc copy issue
+        }
       }
     }
     const contentsRoot = path.join(cleanInstallDir, 'Contents')
@@ -601,15 +943,30 @@ export async function performInstall(opts: PerformInstallOptions): Promise<{ ins
     await runRegCommand(['add', REG_UNINSTALL_KEY, '/v', 'EstimatedSize', '/t', 'REG_DWORD', '/d', String(estimatedKb), '/f'])
     await runRegCommand(['add', REG_UNINSTALL_KEY, '/v', 'NoModify', '/t', 'REG_DWORD', '/d', '1', '/f'])
     await runRegCommand(['add', REG_UNINSTALL_KEY, '/v', 'NoRepair', '/t', 'REG_DWORD', '/d', '1', '/f'])
+
+    // Probe Windows runtime dependencies & install Python helper packages when available (offline safe)
+    emit({ step: 'configure', percent: 93, label: '正在检测并配置 Windows 运行依赖与自检环境...' })
+    try {
+      await prepareWindowsEnvironment({
+        installDir: cleanInstallDir,
+        appDataRoot: getAppDataInstallRoot(),
+        skipNetworkInstall: false,
+        onProgress: (label) => emit({ step: 'configure', percent: 95, label })
+      })
+    } catch {
+      // Never block installer completion if Windows env setup encounters restricted permissions
+    }
   } else {
-    // Also prepare bridge README + Contents workspace in skipSystemRegistration mode for installer E2E checks
-    const readmeSrc = path.join(opts.payloadDir, 'resources', 'AGENT_BRIDGE_README.md')
-    const readmeDest = path.join(cleanInstallDir, 'AGENT_BRIDGE_README.md')
-    if (fs.existsSync(readmeSrc)) {
-      try {
-        fs.copyFileSync(readmeSrc, readmeDest)
-      } catch {
-        // ignore
+    // Also prepare bridge & auto-config docs + Contents workspace in skipSystemRegistration mode for installer E2E checks
+    for (const docName of ['AGENT_BRIDGE_README.md', 'AGENT_AUTO_CONFIG.md']) {
+      const docSrc = path.join(opts.payloadDir, 'resources', docName)
+      const docDest = path.join(cleanInstallDir, docName)
+      if (fs.existsSync(docSrc)) {
+        try {
+          fs.copyFileSync(docSrc, docDest)
+        } catch {
+          // ignore
+        }
       }
     }
     const contentsRoot = path.join(cleanInstallDir, 'Contents')

@@ -9,7 +9,12 @@ import { ImporterService } from '../src/main/workspace/importer'
 import { PromptComposer } from '../src/main/orchestrator/prompt-composer'
 import { BUILTIN_SKILL_IDS, SkillLoader } from '../src/main/orchestrator/skill-loader'
 import { SKILL_GITHUB_REGISTRY, SkillUpdaterService } from '../src/main/updater/skill-updater'
-import { exportProjectEnhanced, inspectProjectExportAvailability } from '../src/main/workspace/project-export'
+import {
+  exportProjectEnhanced,
+  inspectProjectExportAvailability,
+  selectDeliverableAssets
+} from '../src/main/workspace/project-export'
+import { PythonRunner } from '../src/main/workspace/python-runner'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -286,5 +291,73 @@ describe('Multi-novel Batch Import & Prompt Composition', () => {
     expect(composed.userDraftPrompt).toContain('《星海迷航》')
     expect(composed.userDraftPrompt).toContain('请分别建立两个作品库')
     expect(composed.summaryLabel).toContain('2 部作品')
+  })
+
+  it('skips empty prose/DNA template stubs and builds a substantive mixed deliverable docx from world + outline outputs', async () => {
+    const ws = mkTemp('ink-deliv-ws-')
+    const projRoot = path.join(ws, '长文小说', '沿河钓帝传')
+    fs.mkdirSync(path.join(projRoot, '正文'), { recursive: true })
+    fs.mkdirSync(path.join(projRoot, '大纲'), { recursive: true })
+    fs.mkdirSync(path.join(projRoot, '设定', '世界观'), { recursive: true })
+    fs.mkdirSync(path.join(projRoot, '规划'), { recursive: true })
+
+    // Empty initialization stubs that previously hijacked deliverable export
+    fs.writeFileSync(path.join(projRoot, '正文', '第001章_序幕.md'), '# 第001章 序幕\n', 'utf8')
+    fs.writeFileSync(
+      path.join(projRoot, '大纲', '00_故事DNA.md'),
+      '# 《沿河钓帝传》Story DNA\n\n- **创作初衷**：[待填写]\n- **核心期待场面**：[待填写]\n',
+      'utf8'
+    )
+
+    // Real member outputs + mirrored planning summaries
+    const worldBody = '# 核心规则\n水汽即灵气，沿河宗禁止违规打窝。'
+    const outlineBody = '# 故事架构\n第1章：何渊骑小牛进沿河宗，巧遇执律双尊迈特李。'
+    fs.writeFileSync(path.join(projRoot, '设定', '世界观', '00_核心规则.md'), worldBody, 'utf8')
+    fs.writeFileSync(path.join(projRoot, '规划', 'worldplan.md'), worldBody, 'utf8')
+    fs.writeFileSync(path.join(projRoot, '大纲', '01_故事架构.md'), outlineBody, 'utf8')
+    fs.writeFileSync(path.join(projRoot, '规划', 'outlineplan.md'), outlineBody, 'utf8')
+    fs.writeFileSync(path.join(projRoot, '规划', 'plan.md'), '# 企划书\n前5章先写台钓。', 'utf8')
+
+    const selected = selectDeliverableAssets(projRoot, [
+      '规划/plan.md',
+      '设定/世界观/00_核心规则.md',
+      '规划/worldplan.md',
+      '大纲/01_故事架构.md',
+      '规划/outlineplan.md'
+    ])
+
+    expect(selected.category).toBe('mixed')
+    expect(selected.files.map((f) => f.relPath)).toEqual([
+      '设定/世界观/00_核心规则.md',
+      '大纲/01_故事架构.md'
+    ])
+    expect(selected.files[0].wordCount).toBeGreaterThan(10)
+    expect(selected.files[1].wordCount).toBeGreaterThan(15)
+
+    const runner = new PythonRunner(
+      new SkillLoader({
+        appDataSkillsDir: mkTemp('ink-deliv-app-skills-'),
+        userSkillsDir: mkTemp('ink-deliv-user-skills-'),
+        bundledSkillsDir: path.resolve(process.cwd(), 'resources', 'skills')
+      })
+    )
+    const exp = await runner.exportSelectedAssets({
+      projectRoot: projRoot,
+      title: '沿河钓帝传',
+      category: selected.category,
+      relPaths: selected.files.map((f) => f.relPath),
+      mergeMode: 'merged',
+      preferredFileName: '《沿河钓帝传》_交付.docx'
+    })
+    expect(exp.ok).toBe(true)
+    expect(exp.outputFiles).toHaveLength(1)
+    const docxPath = exp.outputFiles[0]
+    expect(path.basename(docxPath)).toBe('《沿河钓帝传》_交付.docx')
+
+    const zip = await JSZip.loadAsync(fs.readFileSync(docxPath))
+    const xml = await zip.file('word/document.xml')!.async('string')
+    expect(xml).toContain('水汽即灵气，沿河宗禁止违规打窝。')
+    expect(xml).toContain('何渊骑小牛进沿河宗，巧遇执律双尊迈特李。')
+    expect(xml).not.toContain('第001章 序幕')
   })
 })

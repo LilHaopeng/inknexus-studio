@@ -47,9 +47,11 @@ import { PythonRunner } from './workspace/python-runner'
 import {
   exportProjectEnhanced,
   inspectProjectExportAvailability,
-  scanExportableAssets
+  isSubstantiveExportFile,
+  scanExportableAssets,
+  selectDeliverableAssets
 } from './workspace/project-export'
-import { AgentDiscoveryService } from './bridge/discovery'
+import { AgentDiscoveryService, saveCustomAgentExecutable, syncAgentAutoConfigApis } from './bridge/discovery'
 import { CliSubprocessRunner } from './bridge/cli-adapters'
 import { AcpBridgeRunner } from './bridge/acp-adapter'
 import { ApiPresetService } from './bridge/api-presets'
@@ -177,6 +179,11 @@ export class StudioRuntime {
     this.cliRunner = new CliSubprocessRunner()
     this.acpRunner = new AcpBridgeRunner()
     this.apiPresets = new ApiPresetService(this.store)
+    try {
+      syncAgentAutoConfigApis(this.store.rootDir, this.store)
+    } catch {
+      // Never block startup on malformed external auto-config file
+    }
     this.apiRunner = new ApiAgentRunner(this.store, this.projectManager)
 
     this.cordisKernel = createNovelCordisKernel()
@@ -210,60 +217,44 @@ export class StudioRuntime {
         this.skillLoader.loadStageReviewStandardsMarkdown(stage, mode, subTemplate),
       exportDeliverableDocx: async ({ projectRoot, title, mode, deliveredFiles }) => {
         try {
-          const assets = scanExportableAssets(projectRoot)
-          const proseAssets = assets.filter((f) => f.category === 'prose')
-          let outPath: string | undefined
-          let chapterCount = 0
-          let wordCount = 0
+          const selected = selectDeliverableAssets(projectRoot, deliveredFiles)
+          if (selected.files.length === 0) return null
 
-          if (proseAssets.length > 0) {
-            const exported = await this.pythonRunner.exportProject({
-              projectRoot,
-              title,
-              mode,
-              format: 'docx'
-            })
-            outPath = exported.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
-            chapterCount = proseAssets.length
-            wordCount = proseAssets.reduce((sum, item) => {
-              try {
-                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
-              } catch {
-                return sum
-              }
-            }, 0)
+          const safeTitle = title.trim().replace(/[\\/:*?"<>|]/g, '_') || path.basename(projectRoot)
+          const preferredFileName = `《${safeTitle}》_交付.docx`
+          let outPath: string | undefined
+
+          if (selected.category === 'prose') {
+            const allProseFiles = scanExportableAssets(projectRoot).filter((f) => f.category === 'prose')
+            const allProseSubstantive =
+              allProseFiles.length > 0 && allProseFiles.every((f) => isSubstantiveExportFile(f.absPath))
+            if (allProseSubstantive) {
+              const exported = await this.pythonRunner.exportProject({
+                projectRoot,
+                title,
+                mode,
+                format: 'docx'
+              })
+              outPath = exported.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
+            }
           }
 
           if (!outPath) {
-            const category: 'world' | 'outline' | 'prose' =
-              proseAssets.length > 0
-                ? 'prose'
-                : assets.some((f) => f.category === 'outline')
-                  ? 'outline'
-                  : 'world'
-            const matched = assets.filter((f) => f.category === category)
-            const relPaths = matched.length > 0 ? matched.map((f) => f.relPath) : deliveredFiles
-            if (relPaths.length === 0) return null
             const res = await this.pythonRunner.exportSelectedAssets({
               projectRoot,
               title,
-              category,
-              relPaths,
-              mergeMode: 'merged'
+              category: selected.category,
+              relPaths: selected.files.map((f) => f.relPath),
+              mergeMode: 'merged',
+              preferredFileName
             })
             outPath = res.outputFiles.find((f) => f.toLowerCase().endsWith('.docx') && fs.existsSync(f))
-            chapterCount = relPaths.length
-            wordCount = matched.reduce((sum, item) => {
-              try {
-                return sum + stripAgentMarkupForDisplay(fs.readFileSync(item.absPath, 'utf8')).replace(/\s+/g, '').length
-              } catch {
-                return sum
-              }
-            }, 0)
           }
 
           if (!outPath || !fs.existsSync(outPath)) return null
           const stat = fs.statSync(outPath)
+          const chapterCount = selected.files.length
+          const wordCount = selected.files.reduce((sum, item) => sum + item.wordCount, 0)
           const payload: DocxDeliverablePayload = {
             filePath: outPath,
             fileName: path.basename(outPath),
@@ -398,6 +389,11 @@ export class StudioRuntime {
   }
 
   async refreshLocalAgents(): Promise<AgentBackendInfo[]> {
+    try {
+      syncAgentAutoConfigApis(this.store.rootDir, this.store)
+    } catch {
+      // ignore non-fatal auto-config sync error
+    }
     const hasDeepSeekApiKey = Boolean(this.store.getApiSecrets()['api-deepseek']?.apiKey)
     this.cachedLocalAgents = await this.discovery.discoverLocalAgents({ hasDeepSeekApiKey })
     return this.cachedLocalAgents
@@ -445,8 +441,17 @@ export class StudioRuntime {
     if (this.cachedLocalAgents.length === 0) {
       await this.refreshLocalAgents()
     }
-    const local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    let local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    if (!local || local.status === 'not-installed' || !local.executablePath || !fs.existsSync(local.executablePath)) {
+      await this.refreshLocalAgents()
+      local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    }
     if (!local) throw new Error(`未知 Agent 后端：${resolvedSelection.backendId}`)
+    if (local.status === 'not-installed' || !local.executablePath || !fs.existsSync(local.executablePath)) {
+      throw new Error(
+        `未在本机找到「${local.name}」可执行文件，请前往「设置 → 本地 Agent CLI」点击「重新探测」或「指定路径」手动绑定。`
+      )
+    }
 
     let effectiveLocal = local
     if (local.id === 'dsh-cli' && !process.env.DEEPSEEK_API_KEY) {
@@ -1080,23 +1085,52 @@ export class StudioRuntime {
       }
     )
     ipcMain.handle('updater:installPendingAndRelaunch', () => this.appUpdater.installPendingAndRelaunch())
-    ipcMain.handle('updater:downloadAndInstall', async (_, downloadUrl: string, assetName: string) => {
-      try {
-        return await this.appUpdater.downloadAndInstall(downloadUrl, assetName, (percent, label) => {
-          this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
-        })
-      } catch (err) {
-        this.getMainWindow()?.webContents.send('updater:progress', {
-          percent: -1,
-          label: err instanceof Error ? err.message : String(err)
-        })
-        throw err
+    ipcMain.handle(
+      'updater:downloadAndInstall',
+      async (_, downloadUrl: string, assetName: string, versionHint?: string) => {
+        try {
+          return await this.appUpdater.downloadAndInstall(
+            downloadUrl,
+            assetName,
+            (percent, label) => {
+              this.getMainWindow()?.webContents.send('updater:progress', { percent, label })
+            },
+            versionHint
+          )
+        } catch (err) {
+          this.getMainWindow()?.webContents.send('updater:progress', {
+            percent: -1,
+            label: err instanceof Error ? err.message : String(err)
+          })
+          throw err
+        }
       }
-    })
+    )
 
     // Agents & API Presets
     ipcMain.handle('agents:discover', () => this.refreshLocalAgents())
     ipcMain.handle('agents:getBridgePaths', () => this.discovery.getBridgePaths())
+    ipcMain.handle('agents:pickExecutable', async (_, agentId: string) => {
+      const win = this.getMainWindow()
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: `选择 ${agentId} 本地可执行文件`,
+        properties: ['openFile'],
+        filters: [
+          { name: 'CLI 可执行文件', extensions: ['exe', 'cmd', 'bat', 'mjs', 'js'] },
+          { name: '所有文件', extensions: ['*'] }
+        ]
+      }
+      const res = win
+        ? await dialog.showOpenDialog(win, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts)
+      if (res.canceled || res.filePaths.length === 0) {
+        return { canceled: true }
+      }
+      const executablePath = res.filePaths[0]
+      saveCustomAgentExecutable(this.store.rootDir, agentId, executablePath)
+      const agents = await this.refreshLocalAgents()
+      return { canceled: false, executablePath, agents }
+    })
     ipcMain.handle('agents:launchLogin', (_, backend: AgentBackendInfo) =>
       this.discovery.launchCliLoginTerminal(backend)
     )
@@ -1167,7 +1201,14 @@ export class StudioRuntime {
         clearTimeout(timer)
       }
     })
-    ipcMain.handle('api:list', () => this.apiPresets.listConfigs())
+    ipcMain.handle('api:list', () => {
+      try {
+        syncAgentAutoConfigApis(this.store.rootDir, this.store)
+      } catch {
+        // ignore non-fatal auto-config sync error
+      }
+      return this.apiPresets.listConfigs()
+    })
     ipcMain.handle(
       'api:save',
       (

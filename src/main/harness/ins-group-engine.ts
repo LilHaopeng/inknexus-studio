@@ -56,6 +56,7 @@ import {
   type MonitorAnomalyEvent
 } from './swarm-monitor'
 import { API_PROVIDER_PRESETS } from '../bridge/api-presets'
+import { CREW_DIRECT_OUTPUT_GUARD } from '../bridge/cli-adapters'
 import {
   REASONING_LABELS,
   inferDefaultReasoningLevels,
@@ -80,7 +81,8 @@ import {
 import { parseReviewOutput } from '../swarm/swarm-coordinator'
 import { computeSessionTitle } from '@shared/session-title'
 import { ProjectManager } from '../workspace/project-manager'
-import { scanExportableAssets } from '../workspace/project-export'
+import { selectDeliverableAssets } from '../workspace/project-export'
+import { syncProjectScaffoldFiles } from '../workspace/project-scaffold-sync'
 import { buildSimpleDocxBuffer } from '../workspace/python-runner'
 import type { NovelCordisKernel } from './cordis-kernel'
 import { NovelToolExecutor } from './novel-tools-plugin'
@@ -98,6 +100,13 @@ import {
   selectCompactionReasoning,
   shouldAutoCompact
 } from './context-compactor'
+
+function isEmptyOutputError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return /未返回正文|未输出正文|未返回有效正文|空正文|empty.*response|empty.*output|no output produced|permission.*denied|auto-denied|工具权限受限/i.test(
+    msg
+  )
+}
 import {
   type ApprovalDecision,
   NovelWorkspaceGuard
@@ -1243,6 +1252,7 @@ export class InsGroupEngine {
 
     member.state = 'working'
     member.currentTaskTitle = params.taskTitle
+    member.lastError = undefined
     member.updatedAt = Date.now()
     member.transcript.push({
       role: 'user',
@@ -1306,6 +1316,7 @@ export class InsGroupEngine {
     const maxStepDowns = 3
     let retryGuidance = ''
 
+    const pendingUserEntry = member.transcript[member.transcript.length - 1]
     try {
       // Drain pending steering notes targeted at this member (or broadcast to all)
       const pendingSteering = (session.steeringNotes ?? []).filter(
@@ -1328,7 +1339,6 @@ export class InsGroupEngine {
         this.persistAndEmit(session)
       }
 
-      const pendingUserEntry = member.transcript[member.transcript.length - 1]
       let priorContext = formatTranscriptContext({
         ...member,
         transcript: member.transcript.slice(0, -1)
@@ -1425,7 +1435,7 @@ export class InsGroupEngine {
       while (true) {
         attemptedReasoningLevels.push(activeReasoning)
         collectedToolLogs = []
-        attemptPrompt = retryGuidance ? `${effectiveUserPrompt}${retryGuidance}` : effectiveUserPrompt
+        attemptPrompt = retryGuidance ? `${retryGuidance}\n\n${effectiveUserPrompt}` : effectiveUserPrompt
 
         let emittedTextChars = 0
         let monitorTriggered = null as MonitorAnomalyEvent | null
@@ -1438,9 +1448,16 @@ export class InsGroupEngine {
           activeReasoning,
           this.monitorConfig?.maxThinkingCharsWithoutText
         )
+        const adaptiveIdleTimeoutMs =
+          this.monitorConfig?.idleTimeoutMs !== undefined
+            ? this.monitorConfig.idleTimeoutMs
+            : activeReasoning === 'high' || activeReasoning === 'xhigh' || activeReasoning === 'max'
+              ? 300_000
+              : 180_000
 
         const watchdog = new MemberWatchdog({
           ...this.monitorConfig,
+          idleTimeoutMs: adaptiveIdleTimeoutMs,
           maxThinkingCharsWithoutText: adaptiveLimit,
           onAnomaly: (anomaly) => {
             const nextReasoning =
@@ -1494,12 +1511,19 @@ export class InsGroupEngine {
         })
         watchdog.start()
 
+        const effectiveSystemPrompt =
+          member.role !== 'coordinator' &&
+          !params.pureDialogue &&
+          !params.systemPrompt.includes('【墨枢无头创作输出约束')
+            ? `${CREW_DIRECT_OUTPUT_GUARD}\n\n${params.systemPrompt}`
+            : params.systemPrompt
+
         try {
           rawResult = await this.runAgentFn({
             sessionId: session.id,
             member: { ...member, selection: { ...member.selection, reasoning: activeReasoning } },
             selection: { ...member.selection, reasoning: activeReasoning },
-            systemPrompt: params.systemPrompt,
+            systemPrompt: effectiveSystemPrompt,
             userPrompt: attemptPrompt,
             imageAttachments: params.imageAttachments,
             pureDialogue: params.pureDialogue,
@@ -1562,10 +1586,61 @@ export class InsGroupEngine {
             })
             activeReasoning = nextReasoning
             retryGuidance =
-              '\n\n【系统提示：上一轮在更高思考档位未输出正文，请精简思考并直接输出完整正文结果，不要重复推演。】'
+              '\n\n【系统提示：上一轮在更高思考档位未输出正文，请精简思考并直接输出完整正文结果，不要重复推演，禁止调用写文件或终端命令工具。】'
             controller = new AbortController()
             this.activeControllers.set(key, controller)
             continue
+          }
+          if (
+            !controller.signal.aborted &&
+            !this.preemptedPipelineSessionIds.has(session.id) &&
+            !this.steeringAbortKeys.has(key) &&
+            (member.state as string) !== 'killed' &&
+            (member.state as string) !== 'stopped' &&
+            member.role !== 'coordinator' &&
+            isEmptyOutputError(attemptErr) &&
+            attemptedReasoningLevels.length <= maxStepDowns
+          ) {
+            const nextReasoning = stepDownReasoningLevel(activeReasoning, supportedLevels)
+            if (nextReasoning !== null || attemptedReasoningLevels.length === 1) {
+              const targetReasoning = nextReasoning ?? activeReasoning
+              const reasonMsg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr)
+              this.pushBoardMessage(session, {
+                fromId: 'monitor',
+                fromName: '监察哨',
+                fromRole: 'monitor',
+                toId: 'all',
+                toName: '创作组全员',
+                toRole: 'all',
+                kind: 'system',
+                modelLabel: `${member.selection.backendId}/${member.selection.model}`,
+                content:
+                  nextReasoning !== null
+                    ? `[监察哨降档重试] ${member.displayName} 在「${REASONING_LABELS[activeReasoning]}」档位未产出正文（${reasonMsg}），自动降低一档至「${REASONING_LABELS[targetReasoning]}」重试。`
+                    : `[自动重试] ${member.displayName} 上一轮未返回正文（${reasonMsg}），已附加直出正文约束重跑本轮。`
+              })
+              member.state = 'working'
+              member.updatedAt = Date.now()
+              this.persistAndEmit(session)
+              params.onStreamEvent?.({
+                requestId: `retry_${Date.now()}`,
+                type: 'status',
+                status:
+                  nextReasoning !== null
+                    ? `未输出正文，已自动降低一档思考（${REASONING_LABELS[targetReasoning]}）重跑本轮…`
+                    : '未输出正文，正在附加直出正文约束自动重试…',
+                swarmSessionId: session.id,
+                memberRole: member.role,
+                memberId: member.id,
+                memberName: member.displayName
+              })
+              activeReasoning = targetReasoning
+              retryGuidance =
+                '\n\n【系统强制纠偏：上一轮未输出有效文本。严禁调用任何写入文件或执行命令工具（write_to_file / replace_file_content / run_command 等），请直接将完整的 Markdown 文档作为本次回复的文本正文输出！】'
+              controller = new AbortController()
+              this.activeControllers.set(key, controller)
+              continue
+            }
           }
           throw attemptErr
         } finally {
@@ -1711,6 +1786,7 @@ export class InsGroupEngine {
       member.lastOutputSnippet = fullText.trim().slice(0, 180)
       member.state = 'waiting'
       member.currentTaskTitle = undefined
+      member.lastError = undefined
       member.updatedAt = Date.now()
       this.persistAndEmit(session)
 
@@ -1719,7 +1795,7 @@ export class InsGroupEngine {
         this.applyMemberStepDirectives(session, member, fullText, params.onStreamEvent)
         const timerDirectives = parseAgentTimerDirectives(fullText)
         for (const directive of timerDirectives.slice(0, 2)) {
-          try {
+    try {
             this.scheduleMemberTimer({
               sessionId: session.id,
               memberId: member.id,
@@ -1738,11 +1814,19 @@ export class InsGroupEngine {
 
       return { fullText, thinkingText, telemetry, toolLogs: mergedToolLogs, durationMs }
     } catch (err) {
+      const rollbackPendingUserTranscript = () => {
+        if (pendingUserEntry && member.transcript[member.transcript.length - 1] === pendingUserEntry) {
+          member.transcript.pop()
+        }
+      }
+      const errMessage = (err instanceof Error ? err.message : String(err)).slice(0, 300)
       const monitorAnomaly = this.abortedByMonitorKeys.get(key)
       if (monitorAnomaly) {
         this.abortedByMonitorKeys.delete(key)
+        rollbackPendingUserTranscript()
         member.state = 'error'
         member.currentTaskTitle = undefined
+        member.lastError = monitorAnomaly.message.slice(0, 300)
         member.updatedAt = Date.now()
         this.persistAndEmit(session)
         if (err instanceof PipelineAbortedError) throw err
@@ -1754,10 +1838,14 @@ export class InsGroupEngine {
           [...attemptedReasoningLevels]
         )
       }
+      rollbackPendingUserTranscript()
       if ((member.state as string) !== 'stopped' && (member.state as string) !== 'killed' && (member.state as string) !== 'error') {
         member.state = controller.signal.aborted ? 'stopped' : 'error'
       }
       member.currentTaskTitle = undefined
+      if (member.state === 'error') {
+        member.lastError = errMessage
+      }
       member.updatedAt = Date.now()
       this.persistAndEmit(session)
       if (controller.signal.aborted && this.preemptedPipelineSessionIds.has(session.id)) {
@@ -2072,7 +2160,7 @@ export class InsGroupEngine {
       let remaining = maxChars
       for (const rel of relPaths) {
         if (remaining <= 200) break
-        try {
+    try {
           const read = this.projectManager.readFile(projectRoot, rel)
           const raw = read.content.trim()
           if (!raw) continue
@@ -2153,7 +2241,7 @@ export class InsGroupEngine {
             const rel = n.relPath.replace(/\\/g, '/')
             let chars = typeof n.wordCount === 'number' && n.wordCount > 0 ? n.wordCount : 0
             if (!chars) {
-              try {
+    try {
                 chars = this.projectManager.readFile(projectRoot, rel).content.replace(/\s+/g, '').length
               } catch {
                 chars = 0
@@ -2270,7 +2358,7 @@ export class InsGroupEngine {
     let remaining = maxChars
     for (const rel of orderedCandidates) {
       if (remaining <= 300) break
-      try {
+    try {
         const raw = this.projectManager.readFile(projectRoot, rel).content.trim()
         if (!raw) continue
         const chunk = raw.length > remaining ? `${raw.slice(0, remaining)}\n...（截断）` : raw
@@ -2304,7 +2392,7 @@ export class InsGroupEngine {
     if (!params.projectRoot || !fs.existsSync(params.projectRoot)) return null
 
     if (this.exportDeliverableDocxFn) {
-      try {
+    try {
         const custom = await this.exportDeliverableDocxFn(params)
         if (custom && custom.filePath && fs.existsSync(custom.filePath)) {
           return custom
@@ -2315,42 +2403,16 @@ export class InsGroupEngine {
     }
 
     try {
-      const assets = scanExportableAssets(params.projectRoot)
-      const proseAssets = assets.filter((f) => f.category === 'prose')
-      const outlineAssets = assets.filter((f) => f.category === 'outline')
-      const worldAssets = assets.filter((f) => f.category === 'world')
+      const selected = selectDeliverableAssets(params.projectRoot, params.deliveredFiles)
+      if (selected.files.length === 0) return null
 
-      let selected = proseAssets
-      if (selected.length === 0) selected = outlineAssets
-      if (selected.length === 0) selected = worldAssets
-
-      const sections: Array<{ heading: string; body: string }> = []
-      if (selected.length > 0) {
-        for (const item of selected) {
-          const raw = fs.readFileSync(item.absPath, 'utf8')
-          const clean = stripAgentMarkupForDisplay(raw).trim()
-          if (!clean) continue
-          sections.push({ heading: item.heading, body: clean })
+      const sections = selected.files.map((item) => {
+        const raw = fs.readFileSync(item.absPath, 'utf8')
+        return {
+          heading: item.heading,
+          body: stripAgentMarkupForDisplay(raw).trim()
         }
-      } else {
-        for (const rel of params.deliveredFiles) {
-          try {
-            const abs = this.projectManager.assertInsideProject(params.projectRoot, rel)
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue
-            const raw = fs.readFileSync(abs, 'utf8')
-            const clean = stripAgentMarkupForDisplay(raw).trim()
-            if (!clean) continue
-            sections.push({
-              heading: path.basename(abs).replace(/\.(md|txt)$/i, ''),
-              body: clean
-            })
-          } catch {
-            // skip invalid relative path
-          }
-        }
-      }
-
-      if (sections.length === 0) return null
+      })
 
       const deliveryDir = path.join(params.projectRoot, '交付')
       fs.mkdirSync(deliveryDir, { recursive: true })
@@ -2360,7 +2422,7 @@ export class InsGroupEngine {
       const buf = buildSimpleDocxBuffer(params.title, sections)
       fs.writeFileSync(outPath, buf)
 
-      const wordCount = sections.reduce((sum, s) => sum + s.body.replace(/\s+/g, '').length, 0)
+      const wordCount = selected.files.reduce((sum, item) => sum + item.wordCount, 0)
       return {
         filePath: outPath,
         fileName,
@@ -2607,7 +2669,7 @@ export class InsGroupEngine {
     const systemPrompt = [
       openingSystem,
       `当前作品：《${params.title}》（模式：${params.mode}）`,
-      '输出格式硬要求：必须在回答最开头输出可解析 JSON 块（以 verdict 字段为主，兼容 status；凡存在任一 S0/S1 问题必须判 REVISE，仅含 S2/S3 建议可判 PASS）：',
+      '输出格式硬要求：严禁调用写入文件或终端命令工具，必须在回答最开头输出可解析 JSON 块（以 verdict 字段为主，兼容 status；凡存在任一 S0/S1 问题必须判 REVISE，仅含 S2/S3 建议可判 PASS）：',
       '```json',
       '{"verdict": "PASS" | "REVISE", "summary": "一句话总结审核结论", "issues": ["[严重度·文件位置] 具体修改要求1", "[严重度·文件位置] 具体修改要求2"]}',
       '```',
@@ -2703,21 +2765,21 @@ export class InsGroupEngine {
         (act.targetMemberId && session.members.find((m) => m.id === act.targetMemberId)) ||
         (act.targetRole && session.members.find((m) => m.role === act.targetRole && m.state !== 'killed'))
       if (act.action === 'interrupt' && target) {
-        try {
+    try {
           this.interruptMember(session.id, target.id)
           applied.push(act)
         } catch {
           // ignore invalid interrupt
         }
       } else if (act.action === 'kill' && target && target.role !== 'coordinator') {
-        try {
+    try {
           this.killMember(session.id, target.id)
           applied.push(act)
         } catch {
           // ignore invalid kill
         }
       } else if (act.action === 'replace_model' && target && act.backendId && act.model) {
-        try {
+    try {
           this.switchMemberModel(session.id, target.id, {
             backendId: act.backendId,
             model: act.model,
@@ -3002,7 +3064,7 @@ export class InsGroupEngine {
         )
         attemptImages = latestUser.imageAttachments ?? userChatMsg.imageAttachments
       }
-      try {
+    try {
         const invoked = await this.invokeMember({
           session,
           member: coordinator,
@@ -3809,6 +3871,17 @@ export class InsGroupEngine {
     const reviewer2 =
       runReview && reviewMode === 'advanced' ? this.ensureMember(session, 'reviewer2') : undefined
 
+    // Clear any stale error state on participating crew members before starting a fresh pipeline run
+    for (const participating of [worldArch, outlineArch, writer, reviewer1, reviewer2]) {
+      if (!participating) continue
+      if (participating.state === 'error' || participating.lastError || participating.currentTaskTitle) {
+        participating.state = 'waiting'
+        participating.lastError = undefined
+        participating.currentTaskTitle = undefined
+        participating.updatedAt = now
+      }
+    }
+
     const draftTaskId = `task_draft_${now}_${crypto.randomBytes(2).toString('hex')}`
     const r1TaskId = `task_r1_${now}_${crypto.randomBytes(2).toString('hex')}`
     const r2TaskId = `task_r2_${now}_${crypto.randomBytes(2).toString('hex')}`
@@ -4149,28 +4222,52 @@ export class InsGroupEngine {
           modelLabel: `${sourceMember.selection.backendId}/${sourceMember.selection.model}`,
           content: req.message
         })
-        const peerRes = await this.invokeMember({
-          session,
-          member: target,
-          systemPrompt: `你是墨枢 InkNexus Studio 的「${target.displayName}」，正在响应同伴 @${sourceMember.displayName} 的跨职能核对询问。请直接围绕作品《${title}》给出简明清晰的解答。`,
-          userPrompt: `来自 @${sourceMember.displayName} 的协同询问：\n${req.message}`,
-          taskTitle: `回应 @${sourceMember.displayName} 沟通`,
-          onStreamEvent: cfg.onStreamEvent
-        })
-        const cleanAnswer = stripAgentMarkupPreservingMarkdown(peerRes.fullText).trim()
-        this.pushBoardMessage(session, {
-          fromId: target.id,
-          fromName: target.displayName,
-          fromRole: target.role,
-          fromAvatarId: target.avatarId,
-          toId: sourceMember.id,
-          toName: sourceMember.displayName,
-          toRole: sourceMember.role,
-          kind: 'draft',
-          modelLabel: `${target.selection.backendId}/${target.selection.model}`,
-          content: cleanAnswer.slice(0, 500)
-        })
-        answers.push(`【${target.displayName}回应 @${sourceMember.displayName}】\n${cleanAnswer}`)
+        try {
+          const peerRes = await this.invokeMember({
+            session,
+            member: target,
+            systemPrompt: `${CREW_DIRECT_OUTPUT_GUARD}\n\n你是墨枢 InkNexus Studio 的「${target.displayName}」，正在响应同伴 @${sourceMember.displayName} 的跨职能核对询问。请直接围绕作品《${title}》给出简明清晰的纯文本解答，严禁调用任何工具。`,
+            userPrompt: `来自 @${sourceMember.displayName} 的协同询问：\n${req.message}`,
+            taskTitle: `回应 @${sourceMember.displayName} 沟通`,
+            readOnlyTools: true,
+            onStreamEvent: cfg.onStreamEvent
+          })
+          const cleanAnswer = stripAgentMarkupPreservingMarkdown(peerRes.fullText).trim()
+          this.pushBoardMessage(session, {
+            fromId: target.id,
+            fromName: target.displayName,
+            fromRole: target.role,
+            fromAvatarId: target.avatarId,
+            toId: sourceMember.id,
+            toName: sourceMember.displayName,
+            toRole: sourceMember.role,
+            kind: 'draft',
+            modelLabel: `${target.selection.backendId}/${target.selection.model}`,
+            content: cleanAnswer.slice(0, 500)
+          })
+          answers.push(`【${target.displayName}回应 @${sourceMember.displayName}】\n${cleanAnswer}`)
+        } catch (peerErr) {
+          if (this.pausedPipelineSessionIds.has(session.id) || this.preemptedPipelineSessionIds.has(session.id)) {
+            throw peerErr
+          }
+          const peerErrMsg = peerErr instanceof Error ? peerErr.message : String(peerErr)
+          target.state = 'waiting'
+          target.lastError = undefined
+          target.currentTaskTitle = undefined
+          target.updatedAt = Date.now()
+          this.persistAndEmit(session)
+          this.pushBoardMessage(session, {
+            fromId: 'monitor',
+            fromName: '监察哨',
+            fromRole: 'monitor',
+            toId: 'all',
+            toName: '创作组全员',
+            toRole: 'all',
+            kind: 'system',
+            modelLabel: `${target.selection.backendId}/${target.selection.model}`,
+            content: `[协同询问已跳过] @${target.displayName} 响应跨职能核对时出现非致命异常（${peerErrMsg.slice(0, 120)}），已自动跳过该补充核对并继续主流程。`
+          })
+        }
       }
       return answers.join('\n\n')
     }
@@ -4210,6 +4307,28 @@ export class InsGroupEngine {
     } catch {
       // ignore plan.md write errors if workspace already has custom permissions
     }
+
+    const syncScaffoldAtStage = (
+      stage: 'plan' | 'world' | 'outline' | 'draft',
+      overrides?: { worldText?: string; outlineText?: string; draftText?: string; draftRelPath?: string }
+    ) => {
+      try {
+        const synced = syncProjectScaffoldFiles({
+          projectRoot,
+          title,
+          mode,
+          subTemplate,
+          stage,
+          briefText: distilledBrief || executePrompt,
+          styleDirective: writerStyleDirective,
+          ...overrides
+        })
+        for (const rel of synced) changedFiles.add(rel)
+      } catch {
+        // scaffold sync is best-effort and must never fail the pipeline
+      }
+    }
+    syncScaffoldAtStage('plan')
 
     const firstTarget = worldArch ?? outlineArch ?? writer
     this.pushBoardMessage(session, {
@@ -4492,11 +4611,11 @@ export class InsGroupEngine {
             ? '- 请在输出终稿前完成冷静自审：核查规则与代价是否自洽闭环、势力与资产要素是否足够支撑全书规模、全文是否完全不含大纲分章表与正文/对白切片，自审合格后直接交付；'
             : '- 输出前自检：规则闭环、代价清晰、设定资产完整，且无越界大纲或正文内容；',
           '【交付与交接方式】',
-          `- 直接输出纯净完整的 Markdown 设定文档，系统将自动落盘至 \`${wTask.targetRelPath ?? '设定/世界观/00_核心规则.md'}\` 与 \`规划/worldplan.md\`；`,
+          `- **工具与直出硬性约束**：严禁调用 \`write_to_file\`、\`replace_file_content\`、\`run_command\` 等写文件或命令行工具！只需直接输出纯净完整的 Markdown 设定文档正文，系统会自动为你落盘至 \`${wTask.targetRelPath ?? '设定/世界观/00_核心规则.md'}\` 与 \`规划/worldplan.md\`；`,
           reviewer1
             ? `- 落盘后系统将自动转交 @${reviewer1.displayName} 审核，审查 PASS 后由总管交接给${outlineArch ? '大纲工程师' : '作者'}。`
             : `- 自审定稿落盘后将自动交接给${outlineArch ? '大纲工程师' : '作者'}。`,
-          `若需跨职能核对细节，可在文末附带 \`<inknexus_peer>{"to":"${outlineArch ? 'outline-architect' : 'writer'}","message":"..."}</inknexus_peer>\`。`
+          `仅当遇到阻塞下游工作的重大设定缺口时才可在文末附带 \`<inknexus_peer>{"to":"${outlineArch ? 'outline-architect' : 'writer'}","message":"..."}</inknexus_peer>\`；常规阶段交接由系统自动完成，请勿额外发送 \`<inknexus_peer>\`。`
         ].join('\n')
 
         let cleanWorldText = ''
@@ -4504,7 +4623,7 @@ export class InsGroupEngine {
         if (cfg.skipWorldWriting) {
           currentSubStage = 'world-review'
           for (const rel of [wTask.targetRelPath ?? '设定/世界观/00_核心规则.md', '规划/worldplan.md']) {
-            try {
+    try {
               const txt = this.projectManager.readFile(projectRoot, rel).content.trim()
               if (txt) {
                 cleanWorldText = txt
@@ -4556,10 +4675,11 @@ export class InsGroupEngine {
             body: cleanWorldText
           })
           changedFiles.add('规划/worldplan.md')
+          syncScaffoldAtStage('world', { worldText: cleanWorldText })
 
-          peerNote = await resolvePeerConsultations(worldArch, res.fullText)
           const wEnd = Date.now()
           syncLiveStep(wTask.id, { status: 'completed', finishedAt: wEnd, durationMs: wEnd - wStart })
+          peerNote = await resolvePeerConsultations(worldArch, res.fullText)
         }
 
         const nextAfterWorld = outlineArch ?? writer
@@ -4595,6 +4715,7 @@ export class InsGroupEngine {
             r2Task: worldReview2Task,
             nextRoleTarget: stopAfterStage === 'world' ? coordinator : nextAfterWorld
           })
+          syncScaffoldAtStage('world', { worldText: cleanWorldText })
           if (stopAfterStage === 'world') {
             pushCoordinatorReceipt('已完成世界观审查（PASS），请验收确认后推进下一阶段。')
           } else {
@@ -4687,7 +4808,7 @@ export class InsGroupEngine {
         const oStart = Date.now()
         let savedWorldPlanText = ''
         if (!worldArch) {
-          try {
+    try {
             savedWorldPlanText = this.projectManager.readFile(projectRoot, '规划/worldplan.md').content.trim()
           } catch {
             savedWorldPlanText = ''
@@ -4709,11 +4830,11 @@ export class InsGroupEngine {
             ? '- 请在输出终稿前完成冷静自审：核查是否 100% 遵循世界观硬规则（零吃书）、总章数/单章字数与重点前期卡点节奏是否清晰可执行、全文是否不含完整正文成稿，自审合格后直接交付；'
             : '- 输出前自检：不违反世界观规则、章节体量与前期卡点完整、无越界正文成稿；',
           '【交付与交接方式】',
-          `- 直接输出结构化纯净 Markdown 大纲，系统将自动落盘至 \`${oTask.targetRelPath || '大纲/01_故事架构.md'}\` 与 \`规划/outlineplan.md\`；`,
+          `- **工具与直出硬性约束**：严禁调用 \`write_to_file\`、\`replace_file_content\`、\`run_command\` 等写文件或命令行工具！只需直接输出结构化纯净 Markdown 大纲正文，系统会自动为你落盘至 \`${oTask.targetRelPath || '大纲/01_故事架构.md'}\` 与 \`规划/outlineplan.md\`；`,
           reviewer1
             ? `- 落盘后系统将自动转交 @${reviewer1.displayName} 审核，审查 PASS 后交由作者正式动笔。`
             : '- 自审定稿落盘后将自动交由作者正式动笔。',
-          '若发现世界观规则缺口或冲突，可在文末直接发起点对点沟通：`<inknexus_peer>{"to":"world-architect","message":"具体核对问题"}</inknexus_peer>`。'
+          '仅当发现世界观规则存在阻塞性缺口或逻辑冲突时才在文末附带 `<inknexus_peer>{"to":"world-architect","message":"具体核对问题"}</inknexus_peer>`；常规交接请勿额外发送 `<inknexus_peer>`。'
         ].join('\n')
 
         let cleanOutlineText = ''
@@ -4721,7 +4842,7 @@ export class InsGroupEngine {
         if (cfg.skipOutlineWriting) {
           currentSubStage = 'outline-review'
           for (const rel of [oTask.targetRelPath || '大纲/01_故事架构.md', '规划/outlineplan.md']) {
-            try {
+    try {
               const txt = this.projectManager.readFile(projectRoot, rel).content.trim()
               if (txt) {
                 cleanOutlineText = txt
@@ -4774,10 +4895,11 @@ export class InsGroupEngine {
             body: cleanOutlineText
           })
           changedFiles.add('规划/outlineplan.md')
+          syncScaffoldAtStage('outline', { outlineText: cleanOutlineText })
 
-          peerNote = await resolvePeerConsultations(outlineArch, res.fullText)
           const oEnd = Date.now()
           syncLiveStep(oTask.id, { status: 'completed', finishedAt: oEnd, durationMs: oEnd - oStart })
+          peerNote = await resolvePeerConsultations(outlineArch, res.fullText)
         }
 
         if (reviewer1 && outlineReview1Task) {
@@ -4812,6 +4934,7 @@ export class InsGroupEngine {
             r2Task: outlineReview2Task,
             nextRoleTarget: stopAfterStage === 'outline' ? coordinator : writer
           })
+          syncScaffoldAtStage('outline', { outlineText: cleanOutlineText })
           if (stopAfterStage === 'outline') {
             pushCoordinatorReceipt('已完成大纲审查（PASS），请验收确认后交由作者动笔。')
           } else if (runWriter) {
@@ -4915,7 +5038,7 @@ export class InsGroupEngine {
         `你是专业中文小说与剧本作者，负责作品《${title}》（模式：${mode}）。请严格对照已落盘的 \`规划/plan.md\`${worldArch || existingDiskContext.includes('worldplan.md') ? '、世界观设定' : ''}${outlineArch || existingDiskContext.includes('outlineplan.md') ? '与大纲蓝图' : ''}，直接输出纯净、高质量正文内容（严禁夹杂控制标签或工程编号，禁止在思考或正文中死循环复读）。`,
         writerStyleDirective,
         chapterDeliveryDirective ? `【本阶段正文交付与篇幅约束】\n${chapterDeliveryDirective}` : '',
-        '【自我验收与交接方式】\n- 写完前自检：剧情承接已落盘世界观与大纲无吃书，单章篇幅与交付章节数达标，文风自然无套话；\n- 交接方式：直接输出纯净正文 Markdown，系统自动落盘并按设定流程提交审查或汇总交付。',
+        '【自我验收与交接方式】\n- 写完前自检：剧情承接已落盘世界观与大纲无吃书，单章篇幅与交付章节数达标，文风自然无套话；\n- **工具与直出硬性约束**：严禁调用 `write_to_file`、`replace_file_content`、`run_command` 等写文件或命令行工具！只需直接输出纯净正文 Markdown，系统自动落盘并按设定流程提交审查或汇总交付。',
         worldArch || outlineArch
           ? '若正文落笔中发现世界观或大纲缺口，可附带 `<inknexus_peer>{"to":"world-architect|outline-architect","message":"..."}</inknexus_peer>` 沟通。'
           : '',
@@ -4956,6 +5079,7 @@ export class InsGroupEngine {
         writer.role
       )
       changedFiles.add(draftRelPath)
+      syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
       const draftEnd = Date.now()
       syncLiveStep(draftTask.id, {
         status: 'completed',
@@ -5125,6 +5249,7 @@ export class InsGroupEngine {
           writer.role
         )
         changedFiles.add(draftRelPath)
+        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
         const revEnd = Date.now()
         syncLiveStep(reviseStepId, {
           status: 'completed',
@@ -5285,6 +5410,7 @@ export class InsGroupEngine {
           writer.role
         )
         changedFiles.add(draftRelPath)
+        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
         const rev2End = Date.now()
         syncLiveStep(revise2StepId, {
           status: 'completed',
@@ -5317,6 +5443,7 @@ export class InsGroupEngine {
     const delivStart = Date.now()
     syncLiveStep(deliveryTask.id, { status: 'in_progress', startedAt: delivStart }, deliveryTask.title)
     const deliveredFiles = Array.from(changedFiles)
+    const selectedAssets = selectDeliverableAssets(projectRoot, deliveredFiles)
     const primaryArtifact = deliveredFiles[deliveredFiles.length - 1] || draftRelPath
     const docxDeliverable = await this.generateDeliverableDocx({
       projectRoot,
@@ -5324,10 +5451,18 @@ export class InsGroupEngine {
       mode,
       deliveredFiles
     })
+    const effectiveSummaryLine =
+      selectedAssets.files.length > 0
+        ? `- 本轮有效产出：${selectedAssets.files.map((f) => `\`${f.relPath}\`（约 ${f.wordCount.toLocaleString()} 字）`).join('、')}`
+        : `- 产物路径：\`${primaryArtifact}\`${runWriter ? `（约 ${currentDraft.replace(/\s+/g, '').length} 字）` : ''}`
     const summaryText = [
       `《${title}》本轮协同创作已交付：`,
-      `- 产物路径：\`${primaryArtifact}\`${runWriter ? `（约 ${currentDraft.replace(/\s+/g, '').length} 字）` : ''}`,
-      ...(docxDeliverable ? [`- 成稿文档：\`${docxDeliverable.fileName}\`（点击下方卡片可直接用默认软件查看，右下角标支持复制文件与另存为）`] : []),
+      effectiveSummaryLine,
+      ...(docxDeliverable
+        ? [
+            `- 成稿文档：\`${docxDeliverable.fileName}\`（${docxDeliverable.chapterCount ?? selectedAssets.files.length} 篇有效资产 · 约 ${(docxDeliverable.wordCount ?? selectedAssets.files.reduce((sum, f) => sum + f.wordCount, 0)).toLocaleString()} 字，点击下方卡片可直接用默认软件查看，右下角标支持复制文件与另存为）`
+          ]
+        : []),
       `- 篇幅与交付规划：${allocationSummary.label}`,
       reviewLogs.length
         ? `- 审查轨迹：\n  ${reviewLogs.join('\n  ')}`
@@ -5394,119 +5529,6 @@ export class InsGroupEngine {
         session.liveWorkflowSteps = undefined
         this.clearStaleInProgressTasks(session)
         return this.persistAndEmit(session)
-      }
-
-      if (err instanceof PipelineAbortedError && err.reasonKind === 'monitor') {
-        const failedMember = err.failedMember
-        const anomaly = err.anomaly
-        const failedStepsSnapshot = workflowSteps.map((s) => ({ ...s }))
-        this.clearStaleInProgressTasks(session)
-        session.workflowStartedAt = undefined
-        session.liveWorkflowSteps = undefined
-        this.clearStaleInProgressTasks(session)
-        if (projectCardMsg?.projectCard) {
-          projectCardMsg.projectCard.changedFiles = Array.from(changedFiles)
-        }
-        this.persistAndEmit(session)
-        cfg.onStreamEvent?.({
-          requestId: `wf_clear_${Date.now()}`,
-          type: 'workflow_steps',
-          steps: [],
-          swarmSessionId: session.id
-        })
-
-        const availableModelsNote = this.buildAvailableModelsNote(session)
-        const stepWakeKey = `${session.id}::${failedMember?.id ?? 'worker'}::${anomaly?.kind ?? 'stall'}`
-        if (!this.monitorWakeupSteps.has(stepWakeKey) && failedMember?.role !== 'coordinator') {
-          this.monitorWakeupSteps.add(stepWakeKey)
-          const alertMsg: ChatMessage = {
-            id: `msg_mon_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-            role: 'user',
-            kind: 'text',
-            content: `[系统监察哨异常通报] 成员「${failedMember?.displayName ?? '创作节点'}」（${
-              failedMember?.selection.backendId ?? ''
-            }/${failedMember?.selection.model ?? ''}）已自动尝试降档重试后仍触发 ${
-              anomaly?.kind ?? '异常'
-            } 熔断：${err.message}。\n当前已就绪可用模型清单：${availableModelsNote}。\n请向作者客观汇报故障原因与已暂停环节。仅当你确认要切换到的具体 backendId 与 model 都在上述可用清单中时，才可输出完整 XML 指令 \`<inknexus_crew_action>{"action":"replace_model","targetRole":"...","backendId":"...","model":"...","reason":"..."}</inknexus_crew_action>\`；若无合适备选模型或不确定目标模型，严禁输出裸 JSON 或宣称「已切换模型并恢复」，请提示作者使用下方恢复卡片直接重跑或换模型续跑。`,
-            timestamp: Date.now()
-          }
-          try {
-            const latestBeforeCoord = this.requireSession(session.id)
-            const prior = [...latestBeforeCoord.messages]
-            await this.executeCoordinatorResponse({
-              session: latestBeforeCoord,
-              userChatMsg: alertMsg,
-              priorMessages: prior,
-              crewStatusNote: this.buildCrewStatusSnapshot(latestBeforeCoord),
-              onStreamEvent: cfg.onStreamEvent
-            })
-          } catch {
-            // Best-effort coordinator wakeup; fall back to clean system notice
-            const fallbackSess = this.requireSession(session.id)
-            fallbackSess.messages.push({
-              id: `msg_mon_fb_${Date.now()}`,
-              role: 'assistant',
-              kind: 'text',
-              content: `⚠️ 监察哨检测到 **${failedMember?.displayName ?? '创作成员'}** 运行异常（${err.message}），已自动熔断保护并暂停当前步骤。你可以使用下方恢复卡片关闭思考重试或切换其他模型从断点续跑。`,
-              timestamp: Date.now()
-            })
-            this.persistAndEmit(fallbackSess)
-          }
-        }
-
-        const latestSess = this.requireSession(session.id)
-        latestSess.workflowStartedAt = undefined
-        latestSess.liveWorkflowSteps = undefined
-
-        const targetMember =
-          failedMember ??
-          latestSess.members.find((m) => m.state === 'error' && m.role !== 'coordinator') ??
-          coordinator
-
-        const recoveryCard: MonitorRecoveryCardPayload = {
-          id: `rec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-          failedMemberId: targetMember.id,
-          failedMemberRole: targetMember.role,
-          failedMemberName: targetMember.displayName,
-          failedStage: currentStage,
-          anomalyKind: anomaly?.kind ?? 'thinking-loop',
-          reason: err.message,
-          attemptedReasoningLevels: err.attemptedReasoningLevels ?? [targetMember.selection.reasoning],
-          currentSelection: { ...targetMember.selection },
-          status: 'pending',
-          resumeConfig: {
-            title,
-            mode,
-            subTemplate,
-            reviewMode,
-            projectRoot,
-            entryRelPath,
-            executePrompt,
-            planSummary: cfg.planSummary,
-            needsWorldArchitect: currentStage === 'world',
-            needsOutlineArchitect:
-              currentStage === 'world' ? Boolean(outlineArch) : currentStage === 'outline',
-            runWriter:
-              currentStage === 'review' ? false : runWriter,
-            runReview,
-            maxRevisions,
-            stopAfterStage,
-            customStepTitles: cfg.customStepTitles
-          }
-        }
-
-        latestSess.messages.push({
-          id: `msg_rec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-          role: 'assistant',
-          kind: 'recovery-card',
-          actionExecuted: false,
-          content: '',
-          recoveryCard,
-          workflowSteps: failedStepsSnapshot,
-          timestamp: Date.now()
-        })
-
-        return this.persistAndEmit(latestSess)
       }
 
       if (
@@ -5592,7 +5614,171 @@ export class InsGroupEngine {
         return this.persistAndEmit(session)
       }
 
-      throw err
+      // Unified recovery for monitor aborts and general worker execution errors
+      const isMonitorAbort = err instanceof PipelineAbortedError && err.reasonKind === 'monitor'
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const stageOwnerMember =
+        currentStage === 'world'
+          ? worldArch
+          : currentStage === 'outline'
+            ? outlineArch
+            : currentStage === 'draft'
+              ? writer
+              : reviewer1 ?? reviewer2
+      const failedMember =
+        (err instanceof PipelineAbortedError ? err.failedMember : undefined) ??
+        session.members.find((m) => m.state === 'error' && m.role !== 'coordinator') ??
+        stageOwnerMember ??
+        coordinator
+      const anomaly = err instanceof PipelineAbortedError ? err.anomaly : undefined
+      const anomalyKind: MonitorRecoveryCardPayload['anomalyKind'] = isMonitorAbort
+        ? anomaly?.kind ?? 'thinking-loop'
+        : isEmptyOutputError(err)
+          ? 'empty-output'
+          : 'execution-error'
+
+      if (!isMonitorAbort) {
+        if (failedMember.state !== 'error') {
+          failedMember.state = 'error'
+        }
+        failedMember.lastError = errMsg.slice(0, 300)
+        failedMember.currentTaskTitle = undefined
+        failedMember.updatedAt = Date.now()
+        for (const step of workflowSteps) {
+          if (step.status === 'in_progress') {
+            step.status = 'failed'
+            step.detail = errMsg.slice(0, 200)
+            step.finishedAt = Date.now()
+          }
+        }
+        const activeTask = [...session.tasks]
+          .reverse()
+          .find((t) => t.ownerRole === failedMember.role && t.status === 'in_progress')
+        if (activeTask) {
+          activeTask.status = 'revise'
+          activeTask.updatedAt = Date.now()
+        }
+        this.pushBoardMessage(session, {
+          fromId: 'monitor',
+          fromName: '监察哨',
+          fromRole: 'monitor',
+          toId: 'all',
+          toName: '创作组全员',
+          toRole: 'all',
+          kind: 'system',
+          modelLabel: `${failedMember.selection.backendId}/${failedMember.selection.model}`,
+          content: `[成员执行异常] ${failedMember.displayName} 执行失败：${errMsg}`
+        })
+      }
+
+      const failedStepsSnapshot = workflowSteps.map((s) => ({ ...s }))
+      this.clearStaleInProgressTasks(session)
+      session.workflowStartedAt = undefined
+      session.liveWorkflowSteps = undefined
+      if (projectCardMsg?.projectCard) {
+        projectCardMsg.projectCard.changedFiles = Array.from(changedFiles)
+      }
+      this.persistAndEmit(session)
+      cfg.onStreamEvent?.({
+        requestId: `wf_clear_${Date.now()}`,
+        type: 'workflow_steps',
+        steps: [],
+        swarmSessionId: session.id
+      })
+
+      const availableModelsNote = this.buildAvailableModelsNote(session)
+      const stepWakeKey = `${session.id}::${failedMember.id}::${anomalyKind}`
+      if (!this.monitorWakeupSteps.has(stepWakeKey) && failedMember.role !== 'coordinator') {
+        this.monitorWakeupSteps.add(stepWakeKey)
+        const alertMsg: ChatMessage = {
+          id: `msg_mon_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          role: 'user',
+          kind: 'text',
+          content: isMonitorAbort
+            ? `[系统监察哨异常通报] 成员「${failedMember.displayName}」（${failedMember.selection.backendId}/${failedMember.selection.model}）已自动尝试降档重试后仍触发 ${anomalyKind} 熔断：${errMsg}。\n当前已就绪可用模型清单：${availableModelsNote}。\n请向作者客观汇报故障原因与已暂停环节。仅当你确认要切换到的具体 backendId 与 model 都在上述可用清单中时，才可输出完整 XML 指令 \`<inknexus_crew_action>{"action":"replace_model","targetRole":"...","backendId":"...","model":"...","reason":"..."}</inknexus_crew_action>\`；若无合适备选模型或不确定目标模型，严禁输出裸 JSON 或宣称「已切换模型并恢复」，请提示作者使用下方恢复卡片直接重跑或换模型续跑。`
+            : `[成员执行异常通报] 成员「${failedMember.displayName}」（${failedMember.selection.backendId}/${failedMember.selection.model}）执行当前环节失败：${errMsg}。\n当前已就绪可用模型清单：${availableModelsNote}。\n请向作者客观说明故障原因与已暂停的环节，严禁伪造产出；仅当确认上述清单中有可用备选模型时才可使用 \`<inknexus_crew_action>{"action":"replace_model","targetRole":"...","backendId":"...","model":"...","reason":"..."}</inknexus_crew_action>\`，否则提示作者检查配置或使用下方恢复卡片重试/换模型续跑。`,
+          timestamp: Date.now()
+        }
+    try {
+          const latestBeforeCoord = this.requireSession(session.id)
+          const prior = [...latestBeforeCoord.messages]
+          await this.executeCoordinatorResponse({
+            session: latestBeforeCoord,
+            userChatMsg: alertMsg,
+            priorMessages: prior,
+            crewStatusNote: this.buildCrewStatusSnapshot(latestBeforeCoord),
+            onStreamEvent: cfg.onStreamEvent
+          })
+        } catch {
+          const fallbackSess = this.requireSession(session.id)
+          fallbackSess.messages.push({
+            id: `msg_mon_fb_${Date.now()}`,
+            role: 'assistant',
+            kind: 'text',
+            content: `⚠️ 成员 **${failedMember.displayName}** 运行异常（${errMsg}），当前步骤已安全暂停并保留上下文。你可以使用下方恢复卡片重试或切换其他模型从断点续跑。`,
+            timestamp: Date.now()
+          })
+          this.persistAndEmit(fallbackSess)
+        }
+      }
+
+      const latestSess = this.requireSession(session.id)
+      latestSess.workflowStartedAt = undefined
+      latestSess.liveWorkflowSteps = undefined
+
+      const targetMember =
+        latestSess.members.find((m) => m.id === failedMember.id) ??
+        latestSess.members.find((m) => m.state === 'error' && m.role !== 'coordinator') ??
+        coordinator
+
+      const recoveryCard: MonitorRecoveryCardPayload = {
+        id: `rec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        failedMemberId: targetMember.id,
+        failedMemberRole: targetMember.role,
+        failedMemberName: targetMember.displayName,
+        failedStage: currentStage,
+        anomalyKind,
+        reason: errMsg,
+        attemptedReasoningLevels:
+          err instanceof PipelineAbortedError && err.attemptedReasoningLevels
+            ? err.attemptedReasoningLevels
+            : [targetMember.selection.reasoning],
+        currentSelection: { ...targetMember.selection },
+        status: 'pending',
+        resumeConfig: {
+          title,
+          mode,
+          subTemplate,
+          reviewMode,
+          projectRoot,
+          entryRelPath,
+          executePrompt,
+          planSummary: cfg.planSummary,
+          needsWorldArchitect: currentStage === 'world',
+          skipWorldWriting: currentSubStage === 'world-review',
+          needsOutlineArchitect:
+            currentStage === 'world' ? Boolean(outlineArch) : currentStage === 'outline',
+          skipOutlineWriting: currentSubStage === 'outline-review',
+          runWriter: currentStage === 'review' ? false : runWriter,
+          runReview,
+          maxRevisions,
+          stopAfterStage,
+          customStepTitles: cfg.customStepTitles
+        }
+      }
+
+      latestSess.messages.push({
+        id: `msg_rec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        role: 'assistant',
+        kind: 'recovery-card',
+        actionExecuted: false,
+        content: '',
+        recoveryCard,
+        workflowSteps: failedStepsSnapshot,
+        timestamp: Date.now()
+      })
+
+      return this.persistAndEmit(latestSess)
     } finally {
       this.activePipelineSessionIds.delete(session.id)
       this.pausedPipelineSessionIds.delete(session.id)
@@ -5620,6 +5806,7 @@ export class InsGroupEngine {
       if (member && member.state === 'error') {
         member.state = 'waiting'
         member.currentTaskTitle = undefined
+        member.lastError = undefined
         member.updatedAt = Date.now()
       }
       return this.persistAndEmit(session)
@@ -5654,6 +5841,7 @@ export class InsGroupEngine {
       if (refreshedMember) {
         refreshedMember.state = 'waiting'
         refreshedMember.currentTaskTitle = undefined
+        refreshedMember.lastError = undefined
         refreshedMember.updatedAt = Date.now()
       }
     }
@@ -5868,6 +6056,10 @@ export class InsGroupEngine {
 
     const prevLabel = `${member.selection.backendId}/${member.selection.model}`
     member.selection = { ...selection }
+    if (member.state === 'error') {
+      member.state = 'waiting'
+      member.lastError = undefined
+    }
     member.updatedAt = Date.now()
     if (member.role === 'coordinator') {
       session.coordinatorSelection = { ...selection }

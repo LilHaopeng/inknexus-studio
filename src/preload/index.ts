@@ -251,8 +251,8 @@ const api = {
       ipcRenderer.invoke('updater:downloadUpdate', params) as Promise<import('@shared/types').PendingAppUpdate>,
     installPendingAndRelaunch: () =>
       ipcRenderer.invoke('updater:installPendingAndRelaunch') as Promise<boolean>,
-    downloadAndInstall: (downloadUrl: string, assetName: string) =>
-      ipcRenderer.invoke('updater:downloadAndInstall', downloadUrl, assetName),
+    downloadAndInstall: (downloadUrl: string, assetName: string, versionHint?: string) =>
+      ipcRenderer.invoke('updater:downloadAndInstall', downloadUrl, assetName, versionHint),
     onProgress: (cb: (payload: { percent: number; label: string }) => void) => {
       const listener = (_: unknown, payload: { percent: number; label: string }) => cb(payload)
       ipcRenderer.on('updater:progress', listener)
@@ -264,6 +264,12 @@ const api = {
   agents: {
     discover: () => ipcRenderer.invoke('agents:discover') as Promise<AgentBackendInfo[]>,
     getBridgePaths: () => ipcRenderer.invoke('agents:getBridgePaths') as Promise<AgentBridgePaths>,
+    pickExecutable: (agentId: string) =>
+      ipcRenderer.invoke('agents:pickExecutable', agentId) as Promise<{
+        canceled: boolean
+        executablePath?: string
+        agents?: AgentBackendInfo[]
+      }>,
     testLocal: (backend: AgentBackendInfo) =>
       ipcRenderer.invoke('agents:testLocal', backend) as Promise<{
         ok: boolean
