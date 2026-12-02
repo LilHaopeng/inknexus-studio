@@ -154,14 +154,15 @@ export function groupLocalAgentsForOnboarding(agents: AgentBackendInfo[]): {
 }
 
 export function buildAgentBridgeRepairPrompt(bridgePaths?: Partial<AgentBridgePaths> | null): string {
+  const autoConfigPath = bridgePaths?.autoConfigPath || 'AGENT_AUTO_CONFIG.md'
   const readmePath = bridgePaths?.readmePath || 'AGENT_BRIDGE_README.md'
   const cfgPath = bridgePaths?.configPath || '%APPDATA%\\InkNexusStudio\\custom-agents.json'
   return [
-    `请帮我将你（以及本机安装的 DSH / WorkBuddy / Qoder / 其他 CLI）正确接入到「墨枢 InkNexus Studio」并刷新出你最新的可用模型列表：`,
-    `1. 请先阅读安装目录下的对接说明书：${readmePath}`,
-    `2. 请实测你本机真实可执行文件路径、启动所需环境变量，并在你当前有效环境下运行命令获取你最新的可用模型 ID 列表；`,
-    `3. 请按照说明书里的 JSON 格式写入（或更新）桥接配置文件：${cfgPath}；`,
-    `4. 完成后告诉我，我会在软件里点击「重新探测本机 CLI」立即生效。`
+    `请帮我将你（以及本机安装的 CLI / API 模型供应商）自动探测并配置接入到「墨枢 InkNexus Studio」：`,
+    `1. 请优先完整阅读自动化配置手册：${autoConfigPath}（以及补充桥接说明：${readmePath}）；`,
+    `2. 请实测本机可用 CLI 的真实可执行文件路径、登录状态、环境变量与最新模型 ID 列表，同时扫描并校验你或本机环境变量中可用的 API Key 与 Base URL；`,
+    `3. 请严格按手册规范写入或更新配置文件：${cfgPath}（支持同时写入 agents 本地 CLI 与 apiProviders / apiKeyEnv 供应商配置，软件会在加载时自动加密密钥并清除明文）；`,
+    `4. 完成后告知我，我会在软件内点击「重新探测本机 CLI」或刷新 API 列表立即生效。`
   ].join('\n')
 }
 

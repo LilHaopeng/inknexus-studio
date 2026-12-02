@@ -16,6 +16,8 @@ extraResources:
     to: THIRD_PARTY_LICENSES.md
   - from: AGENT_BRIDGE_README.md
     to: AGENT_BRIDGE_README.md
+  - from: AGENT_AUTO_CONFIG.md
+    to: AGENT_AUTO_CONFIG.md
   - from: build/icon.ico
     to: icon.ico
   - from: build/icon.png

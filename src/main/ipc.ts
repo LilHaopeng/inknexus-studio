@@ -49,7 +49,12 @@ import {
   inspectProjectExportAvailability,
   scanExportableAssets
 } from './workspace/project-export'
-import { AgentDiscoveryService } from './bridge/discovery'
+import {
+  AgentDiscoveryService,
+  saveCustomAgentExecutable,
+  syncAgentAutoConfigApis,
+  syncAgentAutoConfigApisAsync
+} from './bridge/discovery'
 import { CliSubprocessRunner } from './bridge/cli-adapters'
 import { AcpBridgeRunner } from './bridge/acp-adapter'
 import { ApiPresetService } from './bridge/api-presets'
@@ -177,6 +182,14 @@ export class StudioRuntime {
     this.cliRunner = new CliSubprocessRunner()
     this.acpRunner = new AcpBridgeRunner()
     this.apiPresets = new ApiPresetService(this.store)
+    try {
+      syncAgentAutoConfigApis(this.store.rootDir, this.store)
+    } catch {
+      // Never block startup on malformed external auto-config file
+    }
+    void syncAgentAutoConfigApisAsync(this.store.rootDir, this.store).catch(() => {
+      // Best-effort background refresh for Windows registry-only apiKeyEnv vars
+    })
     this.apiRunner = new ApiAgentRunner(this.store, this.projectManager)
 
     this.cordisKernel = createNovelCordisKernel()
@@ -398,6 +411,13 @@ export class StudioRuntime {
   }
 
   async refreshLocalAgents(): Promise<AgentBackendInfo[]> {
+    try {
+      await syncAgentAutoConfigApisAsync(this.store.rootDir, this.store, process.env, {
+        forceRefreshEnv: true
+      })
+    } catch {
+      // ignore non-fatal auto-config sync error
+    }
     const hasDeepSeekApiKey = Boolean(this.store.getApiSecrets()['api-deepseek']?.apiKey)
     this.cachedLocalAgents = await this.discovery.discoverLocalAgents({ hasDeepSeekApiKey })
     return this.cachedLocalAgents
@@ -445,8 +465,17 @@ export class StudioRuntime {
     if (this.cachedLocalAgents.length === 0) {
       await this.refreshLocalAgents()
     }
-    const local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    let local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    if (!local || local.status === 'not-installed' || !local.executablePath || !fs.existsSync(local.executablePath)) {
+      await this.refreshLocalAgents()
+      local = this.cachedLocalAgents.find((a) => a.id === resolvedSelection.backendId)
+    }
     if (!local) throw new Error(`未知 Agent 后端：${resolvedSelection.backendId}`)
+    if (local.status === 'not-installed' || !local.executablePath || !fs.existsSync(local.executablePath)) {
+      throw new Error(
+        `未在本机找到「${local.name}」可执行文件，请前往「设置 → 本地 Agent CLI」点击「重新探测」或「指定路径」手动绑定。`
+      )
+    }
 
     let effectiveLocal = local
     if (local.id === 'dsh-cli' && !process.env.DEEPSEEK_API_KEY) {
@@ -1097,6 +1126,27 @@ export class StudioRuntime {
     // Agents & API Presets
     ipcMain.handle('agents:discover', () => this.refreshLocalAgents())
     ipcMain.handle('agents:getBridgePaths', () => this.discovery.getBridgePaths())
+    ipcMain.handle('agents:pickExecutable', async (_, agentId: string) => {
+      const win = this.getMainWindow()
+      const dialogOpts: Electron.OpenDialogOptions = {
+        title: `选择 ${agentId} 本地可执行文件`,
+        properties: ['openFile'],
+        filters: [
+          { name: 'CLI 可执行文件', extensions: ['exe', 'cmd', 'bat', 'mjs', 'js'] },
+          { name: '所有文件', extensions: ['*'] }
+        ]
+      }
+      const res = win
+        ? await dialog.showOpenDialog(win, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts)
+      if (res.canceled || res.filePaths.length === 0) {
+        return { canceled: true }
+      }
+      const executablePath = res.filePaths[0]
+      saveCustomAgentExecutable(this.store.rootDir, agentId, executablePath)
+      const agents = await this.refreshLocalAgents()
+      return { canceled: false, executablePath, agents }
+    })
     ipcMain.handle('agents:launchLogin', (_, backend: AgentBackendInfo) =>
       this.discovery.launchCliLoginTerminal(backend)
     )
@@ -1167,7 +1217,14 @@ export class StudioRuntime {
         clearTimeout(timer)
       }
     })
-    ipcMain.handle('api:list', () => this.apiPresets.listConfigs())
+    ipcMain.handle('api:list', async () => {
+      try {
+        await syncAgentAutoConfigApisAsync(this.store.rootDir, this.store)
+      } catch {
+        // ignore non-fatal auto-config sync error
+      }
+      return this.apiPresets.listConfigs()
+    })
     ipcMain.handle(
       'api:save',
       (

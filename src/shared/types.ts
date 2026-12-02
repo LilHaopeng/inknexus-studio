@@ -268,6 +268,7 @@ export interface AgentBackendInfo {
 
 export interface AgentBridgePaths {
   readmePath: string
+  autoConfigPath?: string
   configPath: string
   configDir: string
   installDir: string

@@ -104,7 +104,7 @@ export function verifySanitizedBuild() {
   for (const rel of scanRoots) {
     collectTextFiles(path.join(ROOT, rel), filesToScan)
   }
-  for (const topDoc of ['package.json', 'README.md', 'THIRD_PARTY_LICENSES.md', 'AGENT_BRIDGE_README.md', 'electron-builder.yml', 'electron.vite.config.ts']) {
+  for (const topDoc of ['package.json', 'README.md', 'THIRD_PARTY_LICENSES.md', 'AGENT_BRIDGE_README.md', 'AGENT_AUTO_CONFIG.md', 'electron-builder.yml', 'electron.vite.config.ts']) {
     const abs = path.join(ROOT, topDoc)
     if (fs.existsSync(abs)) filesToScan.push(abs)
   }

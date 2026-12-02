@@ -264,6 +264,12 @@ const api = {
   agents: {
     discover: () => ipcRenderer.invoke('agents:discover') as Promise<AgentBackendInfo[]>,
     getBridgePaths: () => ipcRenderer.invoke('agents:getBridgePaths') as Promise<AgentBridgePaths>,
+    pickExecutable: (agentId: string) =>
+      ipcRenderer.invoke('agents:pickExecutable', agentId) as Promise<{
+        canceled: boolean
+        executablePath?: string
+        agents?: AgentBackendInfo[]
+      }>,
     testLocal: (backend: AgentBackendInfo) =>
       ipcRenderer.invoke('agents:testLocal', backend) as Promise<{
         ok: boolean
