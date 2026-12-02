@@ -253,6 +253,21 @@ function splitSystemPromptForArgv(
   }
 }
 
+export const NATIVE_SESSION_RESUME_BACKENDS = new Set<string>([
+  'agy-cli',
+  'dsh-cli',
+  'claude-cli',
+  'qoder-cli',
+  'qoder-cn-cli',
+  'gemini-cli',
+  'workbuddy-cn-cli',
+  'workbuddy-intl-cli'
+])
+
+export function supportsNativeCliSessionResume(backendId: string): boolean {
+  return NATIVE_SESSION_RESUME_BACKENDS.has(backendId)
+}
+
 export function appendImagePromptNotice(
   combinedPrompt: string,
   imageAttachments?: ChatImageAttachment[]
@@ -263,12 +278,13 @@ export function appendImagePromptNotice(
     const dim = img.width && img.height ? `，${img.width}x${img.height}` : ''
     return `${i + 1}. ${img.name}（${img.mediaType}${dim}）：${img.localPath}`
   })
+  // Always append dynamic image paths AFTER the static prompt prefix to preserve Prompt Cache hits.
   return [
+    combinedPrompt,
+    '',
     '【作者随附图片参考素材（本地路径）】',
     ...lines,
-    '（如你的工具或视觉能力支持读取本地图片，请先结合以上图片内容进行理解与创作分析。）',
-    '',
-    combinedPrompt
+    '（如你的工具或视觉能力支持读取本地图片，请先结合以上图片内容进行理解与创作分析。）'
   ].join('\n')
 }
 
@@ -282,6 +298,9 @@ export function buildCliCommandArgs(params: {
 }): BuiltCliInvocation {
   const { backend, req, mappedNativeReasoning } = params
   const isPureDialogue = req.pureDialogue === true
+  const isNativeResume = Boolean(
+    req.sessionId && req.resumeNativeSession && supportsNativeCliSessionResume(backend.id)
+  )
   const NATIVE_SYSTEM_PROMPT_IDS = new Set([
     'qoder-cn-cli',
     'qoder-cli',
@@ -291,17 +310,24 @@ export function buildCliCommandArgs(params: {
   ])
 
   const shouldInjectHostIsolation =
+    !isNativeResume &&
     isPureDialogue &&
     !NATIVE_SYSTEM_PROMPT_IDS.has(backend.id) &&
     !params.combinedPrompt.includes('【宿主环境隔离声明')
-  const webPolicyNote = isPureDialogue && !NATIVE_SYSTEM_PROMPT_IDS.has(backend.id)
-    ? req.webSearchEnabled
-      ? '\n\n【联网资料检索已开启】可按需使用只读联网搜索/网页查阅核实公开资料，严禁读写本地代码或执行终端命令。'
-      : '\n\n【离线纯对话模式】严禁调用外部联网或本地工具。'
-    : ''
+  const webPolicyNote =
+    !isNativeResume && isPureDialogue && !NATIVE_SYSTEM_PROMPT_IDS.has(backend.id)
+      ? req.webSearchEnabled
+        ? '\n\n【联网资料检索已开启】可按需使用只读联网搜索/网页查阅核实公开资料，严禁读写本地代码或执行终端命令。'
+        : '\n\n【离线纯对话模式】严禁调用外部联网或本地工具。'
+      : ''
   const baseCombinedPrompt = shouldInjectHostIsolation
     ? `${HOST_ISOLATION_HEADER}${webPolicyNote}\n\n${params.combinedPrompt}`
-    : isPureDialogue && !NATIVE_SYSTEM_PROMPT_IDS.has(backend.id) && webPolicyNote && !params.combinedPrompt.includes('【联网资料检索已开启】') && !params.combinedPrompt.includes('【离线纯对话模式】')
+    : !isNativeResume &&
+        isPureDialogue &&
+        !NATIVE_SYSTEM_PROMPT_IDS.has(backend.id) &&
+        webPolicyNote &&
+        !params.combinedPrompt.includes('【联网资料检索已开启】') &&
+        !params.combinedPrompt.includes('【离线纯对话模式】')
       ? `${params.combinedPrompt}${webPolicyNote}`
       : params.combinedPrompt
   const combinedPrompt = appendImagePromptNotice(baseCombinedPrompt, req.imageAttachments)
@@ -500,9 +526,14 @@ export function buildCliCommandArgs(params: {
     }
     if (req.sessionId) cArgs.push('--resume', req.sessionId)
 
-    const baseUser = sysText ? req.userPrompt || '' : baseCombinedPrompt
+    const baseUser = isNativeResume
+      ? (req.deltaUserPrompt ?? req.userPrompt ?? '')
+      : sysText
+        ? req.userPrompt || ''
+        : baseCombinedPrompt
+    const effectiveOverflow = isNativeResume ? '' : overflowNote
     stdinPrompt = appendImagePromptNotice(
-      overflowNote ? `${overflowNote}\n\n${baseUser}` : baseUser,
+      effectiveOverflow ? `${effectiveOverflow}\n\n${baseUser}` : baseUser,
       req.imageAttachments
     )
 
@@ -571,9 +602,14 @@ export function buildCliCommandArgs(params: {
     }
     if (req.sessionId) qArgs.push('-r', req.sessionId)
 
-    const baseUser = sysText ? req.userPrompt || '' : baseCombinedPrompt
+    const baseUser = isNativeResume
+      ? (req.deltaUserPrompt ?? req.userPrompt ?? '')
+      : sysText
+        ? req.userPrompt || ''
+        : baseCombinedPrompt
+    const effectiveOverflow = isNativeResume ? '' : overflowNote
     stdinPrompt = appendImagePromptNotice(
-      overflowNote ? `${overflowNote}\n\n${baseUser}` : baseUser,
+      effectiveOverflow ? `${effectiveOverflow}\n\n${baseUser}` : baseUser,
       req.imageAttachments
     )
 
@@ -664,7 +700,11 @@ export function buildCliCommandArgs(params: {
     if (effectiveModel && effectiveModel !== 'default') wbArgs.push('--model', effectiveModel)
     if (req.sessionId) wbArgs.push('--resume', req.sessionId)
 
-    const baseUser = sysText ? req.userPrompt || '' : baseCombinedPrompt
+    const baseUser = isNativeResume
+      ? (req.deltaUserPrompt ?? req.userPrompt ?? '')
+      : sysText
+        ? req.userPrompt || ''
+        : baseCombinedPrompt
     stdinPrompt = appendImagePromptNotice(baseUser, req.imageAttachments)
 
     if (/\.(mjs|js|cjs)$/i.test(backend.executablePath)) {
@@ -1335,7 +1375,12 @@ export class CliSubprocessRunner {
       req.onEvent({ requestId: req.requestId, type: 'status', status: mapped.mappedNote })
     }
 
-    const combinedPrompt = `${req.systemPrompt}\n\n---\n\n${req.userPrompt}`
+    const isNativeResume = Boolean(
+      req.sessionId && req.resumeNativeSession && supportsNativeCliSessionResume(backend.id)
+    )
+    const combinedPrompt = isNativeResume
+      ? (req.deltaUserPrompt ?? req.userPrompt)
+      : `${req.systemPrompt}\n\n---\n\n${req.userPrompt}`
     const built = buildCliCommandArgs({
       backend,
       req,
@@ -1442,11 +1487,20 @@ export class CliSubprocessRunner {
           usage.outputTokens > 0
             ? Number((usage.outputTokens / Math.max(durationMs / 1000, 0.05)).toFixed(1))
             : 0
-        const cacheDenom = Math.max(usage.inputTokens, usage.cacheReadTokens)
+        const isAnthropicStyleNetInput =
+          backend.id === 'claude-cli' ||
+          usage.cacheReadTokens > usage.inputTokens ||
+          (usage.cacheWriteTokens > 0 &&
+            (backend.id === 'workbuddy-cn-cli' || backend.id === 'workbuddy-intl-cli'))
+        const cacheDenom = isAnthropicStyleNetInput
+          ? usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+          : Math.max(usage.inputTokens, usage.cacheReadTokens)
         const cacheHitRate =
           usage.cacheReadTokens > 0 && cacheDenom > 0
             ? Number(Math.min(1, usage.cacheReadTokens / cacheDenom).toFixed(4))
-            : undefined
+            : usage.cacheWriteTokens > 0
+              ? 0
+              : undefined
 
         const snapshot: AgentTelemetrySnapshot = {
           backendId: backend.id,

@@ -3,11 +3,13 @@ import type {
   CreationMode,
   DeliveryBatchMode,
   MilestoneStopAt,
+  ProseReviewTiming,
   ReviewMode,
   SubTemplateId,
   SwarmCrewActionDirective,
   SwarmMemberRole,
-  WordCountToleranceMode
+  WordCountToleranceMode,
+  WorldOutlineReviewPolicy
 } from './types'
 
 /**
@@ -37,6 +39,8 @@ export interface ParsedConfirmPlanDirective {
   writingStyle?: string
   writingStyleCustom?: string
   reviewMode?: ReviewMode
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  proseReviewTiming?: ProseReviewTiming
   workflowSteps?: string[]
 }
 
@@ -835,6 +839,12 @@ export function parseAgentConfirmPlanBlock(rawText: string): ParsedConfirmPlanDi
     }
     if (obj.reviewMode === 'self' || obj.reviewMode === 'single' || obj.reviewMode === 'advanced') {
       out.reviewMode = obj.reviewMode
+    }
+    if (obj.worldOutlineReviewPolicy === 'follow' || obj.worldOutlineReviewPolicy === 'skip') {
+      out.worldOutlineReviewPolicy = obj.worldOutlineReviewPolicy
+    }
+    if (obj.proseReviewTiming === 'after-complete' || obj.proseReviewTiming === 'per-chapter') {
+      out.proseReviewTiming = obj.proseReviewTiming
     }
     if (Array.isArray(obj.workflowSteps)) {
       const steps = obj.workflowSteps

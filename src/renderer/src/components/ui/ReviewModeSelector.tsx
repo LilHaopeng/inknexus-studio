@@ -1,10 +1,18 @@
 import React from 'react'
 import { AlertTriangle, ShieldCheck, UserCheck, Users } from 'lucide-react'
-import type { ReviewMode } from '@shared/types'
+import type { ProseReviewTiming, ReviewMode, WorldOutlineReviewPolicy } from '@shared/types'
+import {
+  PROSE_REVIEW_TIMING_OPTIONS,
+  WORLD_OUTLINE_REVIEW_POLICY_OPTIONS
+} from '@shared/creation-spec'
 
 interface ReviewModeSelectorProps {
   value: ReviewMode
   onChange: (mode: ReviewMode) => void
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  onWorldOutlineReviewPolicyChange?: (policy: WorldOutlineReviewPolicy) => void
+  proseReviewTiming?: ProseReviewTiming
+  onProseReviewTimingChange?: (timing: ProseReviewTiming) => void
   compact?: boolean
 }
 
@@ -34,7 +42,14 @@ const OPTIONS: Array<{
   }
 ]
 
-export const ReviewModeSelector: React.FC<ReviewModeSelectorProps> = ({ value, onChange }) => {
+export const ReviewModeSelector: React.FC<ReviewModeSelectorProps> = ({
+  value,
+  onChange,
+  worldOutlineReviewPolicy,
+  onWorldOutlineReviewPolicyChange,
+  proseReviewTiming,
+  onProseReviewTimingChange
+}) => {
   const current = OPTIONS.find((o) => o.id === value) ?? OPTIONS[1]
 
   return (
@@ -85,6 +100,58 @@ export const ReviewModeSelector: React.FC<ReviewModeSelectorProps> = ({ value, o
           <span>
             <strong className="font-medium">高级审查：</strong>该模式下会消耗大量token额度
           </span>
+        </div>
+      )}
+
+      {onWorldOutlineReviewPolicyChange && (
+        <div className="space-y-1 pt-1">
+          <div className="text-[0.75rem] font-medium text-text-secondary">大纲 / 世界观审查</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {WORLD_OUTLINE_REVIEW_POLICY_OPTIONS.map((opt) => {
+              const active = (worldOutlineReviewPolicy ?? 'follow') === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  title={opt.hint}
+                  onClick={() => onWorldOutlineReviewPolicyChange(opt.id)}
+                  className={`rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                    active
+                      ? 'border-accent bg-accent text-on-accent'
+                      : 'border-border bg-surface text-text-secondary hover:border-accent/45 hover:text-text-primary'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {onProseReviewTimingChange && (
+        <div className="space-y-1 pt-0.5">
+          <div className="text-[0.75rem] font-medium text-text-secondary">正文审查时机</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {PROSE_REVIEW_TIMING_OPTIONS.map((opt) => {
+              const active = (proseReviewTiming ?? 'after-complete') === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  title={opt.hint}
+                  onClick={() => onProseReviewTimingChange(opt.id)}
+                  className={`rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                    active
+                      ? 'border-accent bg-accent text-on-accent'
+                      : 'border-border bg-surface text-text-secondary hover:border-accent/45 hover:text-text-primary'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
         </div>
       )}
     </div>

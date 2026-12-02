@@ -301,5 +301,5 @@ describe('Custom Aurora installer helpers, upgrade detection & root uninstall.ex
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 })

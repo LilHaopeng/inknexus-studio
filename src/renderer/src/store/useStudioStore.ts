@@ -21,12 +21,14 @@ import type {
   PendingAppUpdate,
   PreComposedPrompt,
   ProjectSummary,
+  ProseReviewTiming,
   ReviewHistoryEntry,
   ReviewMode,
   SkillRegistryItem,
   SwarmJob,
   SwarmMemberRole,
-  WorkflowStepRecord
+  WorkflowStepRecord,
+  WorldOutlineReviewPolicy
 } from '@shared/types'
 import {
   resolveLiveTelemetryOnSessionsReplace,
@@ -123,6 +125,8 @@ interface StudioState {
   streamingMemberName: string | null
   reviewMode: ReviewMode
   reviewModeConfirmed: boolean
+  worldOutlineReviewPolicy: WorldOutlineReviewPolicy
+  proseReviewTiming: ProseReviewTiming
   agentSelection: AgentSelection
   agentsDiscovered: boolean
   roleAgentOverrides: Record<string, Partial<Record<AgentRoleId, AgentSelection>>>
@@ -200,6 +204,8 @@ interface StudioState {
     status?: 'running' | 'done' | 'error'
   }) => void
   setReviewMode: (mode: ReviewMode, confirmed?: boolean) => void
+  setWorldOutlineReviewPolicy: (policy: WorldOutlineReviewPolicy) => void
+  setProseReviewTiming: (timing: ProseReviewTiming) => void
   setAgentSelection: (sel: AgentSelection) => void
   setAgentsDiscovered: (discovered: boolean) => void
   setRoleAgentOverride: (projectRoot: string, role: AgentRoleId, sel: AgentSelection) => void
@@ -266,6 +272,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   streamingMemberName: null,
   reviewMode: 'single',
   reviewModeConfirmed: false,
+  worldOutlineReviewPolicy: 'follow',
+  proseReviewTiming: 'after-complete',
   agentSelection: {
     backendId: '',
     model: '',
@@ -308,7 +316,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   pendingShelfLaunch: null,
 
   setPage: (page) => set({ page }),
-  setConfig: (config) => set({ config }),
+  setConfig: (config) =>
+    set((s) => ({
+      config,
+      worldOutlineReviewPolicy: config.defaultWorldOutlineReviewPolicy ?? s.worldOutlineReviewPolicy,
+      proseReviewTiming: config.defaultProseReviewTiming ?? s.proseReviewTiming
+    })),
   setProjects: (projects) => set({ projects }),
   setActiveProject: (activeProject) => set({ activeProject }),
   setAssets: (assets) => set({ assets }),
@@ -410,6 +423,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       reviewMode,
       reviewModeConfirmed: confirmed !== undefined ? confirmed : s.reviewModeConfirmed
     })),
+  setWorldOutlineReviewPolicy: (worldOutlineReviewPolicy) => set({ worldOutlineReviewPolicy }),
+  setProseReviewTiming: (proseReviewTiming) => set({ proseReviewTiming }),
   setAgentSelection: (agentSelection) => set({ agentSelection }),
   setAgentsDiscovered: (agentsDiscovered) => set({ agentsDiscovered }),
   setRoleAgentOverride: (projectRoot, role, sel) =>

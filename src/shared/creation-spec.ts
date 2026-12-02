@@ -2,9 +2,11 @@ import type {
   ChapterAllocationMode,
   CreationMode,
   DeliveryBatchMode,
+  ProseReviewTiming,
   ReviewMode,
   SubTemplateId,
-  WordCountToleranceMode
+  WordCountToleranceMode,
+  WorldOutlineReviewPolicy
 } from './types'
 
 export interface CreationSpecSnapshot {
@@ -19,6 +21,8 @@ export interface CreationSpecSnapshot {
   plannedChapterCount?: number
   wordsPerChapter?: number
   reviewMode: ReviewMode
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  proseReviewTiming?: ProseReviewTiming
   writingStyle?: string
   writingStyleCustom?: string
 }
@@ -80,6 +84,7 @@ export function buildChapterDeliveryDirective(params: {
   chapterAllocationMode?: ChapterAllocationMode
   plannedChapterCount?: number
   wordsPerChapter?: number
+  proseReviewTiming?: ProseReviewTiming
 }): string {
   const batchMode = params.deliveryBatchMode ?? 'full-work'
   const batchLine =
@@ -87,8 +92,8 @@ export function buildChapterDeliveryDirective(params: {
       ? `交付验收节奏：自定义分段交付——本轮先撰写并落盘前 ${Math.max(
           1,
           Math.min(100, Math.round(params.deliveryChapterCount || 3))
-        )} 章，完成审查后交付给作者验收，再继续后续章节。`
-      : '交付验收节奏：一次写全文——按规划结构完整写出全部目标章节并统一过审交付。'
+        )} 章，完成后交付给作者验收，再继续后续章节。`
+      : '交付验收节奏：一次写全文——按规划结构完整写出全部目标章节并统一交付。'
 
   const alloc = computeChapterAllocationSummary(params)
   const allocLine =
@@ -102,7 +107,12 @@ export function buildChapterDeliveryDirective(params: {
           ).toLocaleString()} 字，请统筹规划为约 ${alloc.chapterCount} 章。`
         : '章节篇幅分配：结合总目标字数与模板节奏，由大纲/作者合理拆解章节数量与单章字数。'
 
-  return `${batchLine}\n${allocLine}`
+  const timingLine =
+    params.proseReviewTiming === 'per-chapter'
+      ? '正文审查时机：每章写完检查一次——每完成一章即进行一次检查/审查，通过后再继续下一章。'
+      : '正文审查时机：完整写完后审查——不强制每章单独审查，完整写完本轮全部目标章节后再统一执行审查。'
+
+  return `${batchLine}\n${allocLine}\n${timingLine}`
 }
 
 export type PipelinePromptStage = 'world' | 'outline' | 'writer'
@@ -120,6 +130,7 @@ export function buildStageDeliveryDirective(
     chapterAllocationMode?: ChapterAllocationMode
     plannedChapterCount?: number
     wordsPerChapter?: number
+    proseReviewTiming?: ProseReviewTiming
   },
   stage: PipelinePromptStage
 ): string {
@@ -347,6 +358,66 @@ export const REVIEW_MODE_OPTIONS: Array<{ id: ReviewMode; label: string }> = [
   { id: 'advanced', label: '高级审查' }
 ]
 
+export const WORLD_OUTLINE_REVIEW_POLICY_OPTIONS: Array<{
+  id: WorldOutlineReviewPolicy
+  label: string
+  hint: string
+}> = [
+  {
+    id: 'follow',
+    label: '跟随审查设置',
+    hint: '世界观与大纲阶段按当前审查机制执行（单独/高级审查或自审）'
+  },
+  {
+    id: 'skip',
+    label: '不审查',
+    hint: '跳过世界观与大纲的独立审查，定稿落盘后直接交接下游'
+  }
+]
+
+export const PROSE_REVIEW_TIMING_OPTIONS: Array<{
+  id: ProseReviewTiming
+  label: string
+  hint: string
+}> = [
+  {
+    id: 'after-complete',
+    label: '完整写完后审查',
+    hint: '不强制每章单独审查，写完本轮全部章节后再统一审查（默认）'
+  },
+  {
+    id: 'per-chapter',
+    label: '每章写完检查一次',
+    hint: '每写完一章立即执行一次检查或审查，通过后再继续下一章'
+  }
+]
+
+export function getWorldOutlineReviewPolicyLabel(policy?: WorldOutlineReviewPolicy): string {
+  return policy === 'skip' ? '不审查' : '跟随审查设置'
+}
+
+export function getProseReviewTimingLabel(timing?: ProseReviewTiming): string {
+  return timing === 'per-chapter' ? '每章写完检查一次' : '完整写完后审查'
+}
+
+export function buildReviewPolicyDirective(params: {
+  reviewMode: ReviewMode
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  proseReviewTiming?: ProseReviewTiming
+}): string {
+  const woPolicy = params.worldOutlineReviewPolicy ?? 'follow'
+  const proseTiming = params.proseReviewTiming ?? 'after-complete'
+  const woText =
+    woPolicy === 'skip'
+      ? '大纲与世界观审查：不审查（落盘后直接交接，不触发独立审查）'
+      : `大纲与世界观审查：跟随当前审查机制（${getReviewModeLabel(params.reviewMode)}）`
+  const proseText =
+    proseTiming === 'per-chapter'
+      ? '正文审查时机：每章写完检查一次（写完单章即检查/审查，通过后再继续下一章）'
+      : '正文审查时机：完整写完后统一审查（不强制每章单独审查，完整写完本轮目标章节后再集中审查）'
+  return `${woText}；${proseText}`
+}
+
 export function getModeLabel(mode: CreationMode): string {
   return CREATION_MODE_META.find((m) => m.id === mode)?.label ?? mode
 }
@@ -443,7 +514,15 @@ export function buildSpecChangePrompt(params: {
     `- 目标体量与浮动：${fmtDiff(prevWordSummary, nextWordSummary)}`,
     `- 交付验收方式：${fmtDiff(prevBatch, nextBatch)}`,
     `- 章节字数分配：${fmtDiff(prevAlloc, nextAlloc)}`,
-    `- 预设审查：${fmtDiff(getReviewModeLabel(prev.reviewMode), getReviewModeLabel(next.reviewMode))}`
+    `- 预设审查：${fmtDiff(getReviewModeLabel(prev.reviewMode), getReviewModeLabel(next.reviewMode))}`,
+    `- 大纲/世界观审查：${fmtDiff(
+      getWorldOutlineReviewPolicyLabel(prev.worldOutlineReviewPolicy),
+      getWorldOutlineReviewPolicyLabel(next.worldOutlineReviewPolicy)
+    )}`,
+    `- 正文审查时机：${fmtDiff(
+      getProseReviewTimingLabel(prev.proseReviewTiming),
+      getProseReviewTimingLabel(next.proseReviewTiming)
+    )}`
   ]
 
   lines.push(`- ${buildWordCountDirective(next.targetWordCount, next.wordCountToleranceMode, next.wordCountTolerancePct)}`)

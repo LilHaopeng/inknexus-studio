@@ -38,22 +38,28 @@ import type {
   PausedWorkflowPayload,
   PermissionApprovalCardPayload,
   ProjectCardPayload,
+  ProseReviewTiming,
   ReasoningLevel,
   ReviewMode,
   SubTemplateId,
-  WordCountToleranceMode
+  WordCountToleranceMode,
+  WorldOutlineReviewPolicy
 } from '@shared/types'
 import { REASONING_LABELS } from '@shared/model-families'
 import { useI18n } from '../../i18n'
 import {
   CHAPTER_ALLOCATION_OPTIONS,
   DELIVERY_BATCH_OPTIONS,
+  PROSE_REVIEW_TIMING_OPTIONS,
   WORD_COUNT_TOLERANCE_OPTIONS,
+  WORLD_OUTLINE_REVIEW_POLICY_OPTIONS,
   computeChapterAllocationSummary,
   formatWordCountLabel,
   formatWordCountToleranceShort,
   getModeLabel,
+  getProseReviewTimingLabel,
   getSubTemplateLabel,
+  getWorldOutlineReviewPolicyLabel,
   getWritingStyleLabel,
   getWritingStyleOptionsWithSelection
 } from '@shared/creation-spec'
@@ -151,6 +157,8 @@ interface ConfirmPlanCardProps {
     planId: string
     confirmed: boolean
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     title?: string
     mode?: CreationMode
     subTemplate?: SubTemplateId
@@ -207,6 +215,12 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
   const [selectedStyle, setSelectedStyle] = useState<string>(payload.writingStyle || 'auto')
   const [selectedStyleCustom, setSelectedStyleCustom] = useState<string>(payload.writingStyleCustom || '')
   const [selectedReview, setSelectedReview] = useState<ReviewMode>(payload.reviewMode || 'single')
+  const [selectedWoReviewPolicy, setSelectedWoReviewPolicy] = useState<WorldOutlineReviewPolicy>(
+    payload.worldOutlineReviewPolicy || 'follow'
+  )
+  const [selectedProseTiming, setSelectedProseTiming] = useState<ProseReviewTiming>(
+    payload.proseReviewTiming || 'after-complete'
+  )
   const [extraNote, setExtraNote] = useState('')
   const { t } = useI18n()
 
@@ -248,6 +262,7 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
               {payload.subTemplate ? ` · ${getSubTemplateLabel(payload.subTemplate)}` : ''}
               {` · 目标 ${formatWordCountLabel(selectedWords)} (${formatWordCountToleranceShort(selectedTolMode, selectedTolPct)})`}
               {` · ${getWritingStyleLabel(selectedStyle, selectedStyleCustom, payload.mode)}`}
+              {` · 审查：${REVIEW_LABELS[selectedReview]}（大纲/世界观：${getWorldOutlineReviewPolicyLabel(selectedWoReviewPolicy)}｜正文：${getProseReviewTimingLabel(selectedProseTiming)}）`}
             </div>
           </div>
         </div>
@@ -577,6 +592,53 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
                 <span>高级审查会调度「审查1 + 审查2」双轮独立复核，将消耗较多 Token 额度</span>
               </div>
             )}
+
+            <div className="mt-2 grid grid-cols-1 gap-2 rounded-xl border border-border/70 bg-surface-raised/60 p-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <div className="text-[0.75rem] font-medium text-text-secondary">大纲 / 世界观审查</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {WORLD_OUTLINE_REVIEW_POLICY_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={busy}
+                      title={opt.hint}
+                      data-testid={`confirm-wo-review-${opt.id}`}
+                      onClick={() => setSelectedWoReviewPolicy(opt.id)}
+                      className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                        selectedWoReviewPolicy === opt.id
+                          ? 'border-accent bg-accent text-on-accent'
+                          : 'border-border bg-surface text-text-secondary hover:border-accent/45 hover:text-text-primary'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="text-[0.75rem] font-medium text-text-secondary">正文审查时机</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {PROSE_REVIEW_TIMING_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={busy}
+                      title={opt.hint}
+                      data-testid={`confirm-prose-timing-${opt.id}`}
+                      onClick={() => setSelectedProseTiming(opt.id)}
+                      className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                        selectedProseTiming === opt.id
+                          ? 'border-accent bg-accent text-on-accent'
+                          : 'border-border bg-surface text-text-secondary hover:border-accent/45 hover:text-text-primary'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
 
           <input
@@ -596,6 +658,8 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
                   planId: payload.id,
                   confirmed: false,
                   reviewMode: selectedReview,
+                  worldOutlineReviewPolicy: selectedWoReviewPolicy,
+                  proseReviewTiming: selectedProseTiming,
                   extraNote: extraNote.trim() || undefined
                 })
               }
@@ -612,6 +676,8 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
                   planId: payload.id,
                   confirmed: true,
                   reviewMode: selectedReview,
+                  worldOutlineReviewPolicy: selectedWoReviewPolicy,
+                  proseReviewTiming: selectedProseTiming,
                   title: selectedTitle.trim() || payload.suggestedTitle,
                   mode: payload.mode,
                   subTemplate: payload.subTemplate,

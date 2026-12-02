@@ -37,6 +37,8 @@ export type CreationIntent =
 
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ReviewMode = 'self' | 'single' | 'advanced'
+export type WorldOutlineReviewPolicy = 'follow' | 'skip'
+export type ProseReviewTiming = 'after-complete' | 'per-chapter'
 export type PermissionMode = 'diff-review' | 'auto-write'
 
 export type BuiltinSkillId =
@@ -111,6 +113,8 @@ export interface AppConfig {
   defaultModel: string
   defaultReasoning: ReasoningLevel
   defaultReviewMode: ReviewMode
+  defaultWorldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  defaultProseReviewTiming?: ProseReviewTiming
   maxSwarmConcurrency: number
   fontFamily: 'serif' | 'sans'
   fontSize: number
@@ -416,6 +420,7 @@ export interface SwarmMemberRecord {
   state: SwarmMemberState
   selection: AgentSelection
   sessionId?: string
+  systemPromptHash?: string
   currentTaskTitle?: string
   lastError?: string
   roundCount: number
@@ -509,6 +514,8 @@ export interface ConfirmPlanCardPayload {
   writingStyle?: string
   writingStyleCustom?: string
   reviewMode: ReviewMode
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  proseReviewTiming?: ProseReviewTiming
   suggestedTitle: string
   executePrompt: string
   workflowSteps?: string[]
@@ -528,6 +535,8 @@ export interface CheckpointCardPayload {
     mode: CreationMode
     subTemplate: SubTemplateId
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     projectRoot: string
     entryRelPath: string
     executePrompt: string
@@ -555,6 +564,8 @@ export interface MonitorRecoveryCardPayload {
     mode: CreationMode
     subTemplate: SubTemplateId
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     projectRoot: string
     entryRelPath: string
     executePrompt: string
@@ -620,6 +631,8 @@ export interface SessionCreationParams {
   writingStyle?: string
   writingStyleCustom?: string
   reviewMode: ReviewMode
+  worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+  proseReviewTiming?: ProseReviewTiming
   teamEnabled?: boolean
   genreExplicitlyChosen?: boolean
   projectTitle?: string

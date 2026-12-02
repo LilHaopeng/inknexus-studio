@@ -426,6 +426,8 @@ const api = {
       wordsPerChapter?: number
       stopAfterStage?: import('@shared/types').MilestoneStopAt
       reviewMode?: ReviewMode
+      worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+      proseReviewTiming?: import('@shared/types').ProseReviewTiming
       writingStyle?: string
       writingStyleCustom?: string
       teamEnabled?: boolean
@@ -463,6 +465,8 @@ const api = {
       plannedChapterCount?: number
       wordsPerChapter?: number
       reviewMode?: ReviewMode
+      worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+      proseReviewTiming?: import('@shared/types').ProseReviewTiming
       writingStyle?: string
       writingStyleCustom?: string
       teamEnabled?: boolean
@@ -495,6 +499,8 @@ const api = {
       planId: string
       confirmed: boolean
       reviewMode: ReviewMode
+      worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+      proseReviewTiming?: import('@shared/types').ProseReviewTiming
       title?: string
       mode?: CreationMode
       subTemplate?: SubTemplateId

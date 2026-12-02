@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { extractReasoningMiddleware, streamText, tool, wrapLanguageModel, type LanguageModelV1 } from 'ai'
+import { extractReasoningMiddleware, streamText, tool, wrapLanguageModel, type CoreMessage, type LanguageModelV1 } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { createAnthropic } from '@ai-sdk/anthropic'
@@ -8,7 +8,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createDeepSeek } from '@ai-sdk/deepseek'
 import { z } from 'zod'
 import { StreamingThinkingTagParser } from '@shared/agent-markup-filter'
-import type { ChatToolLogItem, DiffProposal, DiscoveredApiModel } from '@shared/types'
+import type { ChatImageAttachment, ChatToolLogItem, DiffProposal, DiscoveredApiModel } from '@shared/types'
 import { extractCacheTokensFromMetadata, TokenMeterService } from '../harness/token-meter-plugin'
 import { AppDataStore } from '../storage/appdata-store'
 import { ProjectManager } from '../workspace/project-manager'
@@ -16,6 +16,90 @@ import { API_PROVIDER_PRESETS } from './api-presets'
 import { mapReasoningLevel } from './reasoning-map'
 import { fetchWebpageSafe, searchWeb } from './web-search'
 import type { AgentExecutionRequest, AgentExecutionResult } from './types'
+
+const ANTHROPIC_EPHEMERAL_CACHE_CONTROL = {
+  anthropic: {
+    cacheControl: { type: 'ephemeral' }
+  }
+} as const
+
+/**
+ * Builds the Vercel AI SDK `streamText` prompt/messages payload optimized for Prompt Caching:
+ * - When structured `historyMessages` are provided (or on `api-anthropic`), emits a standard
+ *   multi-turn `messages[]` array (`system` -> stable append-only history -> latest `user` delta).
+ * - On `api-anthropic`, attaches explicit `cacheControl: { type: 'ephemeral' }` breakpoints to
+ *   the static `system` message and the final historical turn so Anthropic caches both the system
+ *   prompt and the stable multi-turn conversation prefix.
+ */
+export function buildApiStreamPayload(
+  req: Pick<
+    AgentExecutionRequest,
+    'selection' | 'systemPrompt' | 'userPrompt' | 'historyMessages' | 'deltaUserPrompt'
+  >,
+  validImages: ChatImageAttachment[] = [],
+  readImageBuffer: (localPath: string) => Buffer = (p) => fs.readFileSync(p)
+): { system?: string; prompt?: string; messages?: CoreMessage[] } {
+  const isAnthropic = req.selection.backendId === 'api-anthropic'
+  const history = (req.historyMessages ?? []).filter((m) => m.content.trim().length > 0)
+  const hasHistory = history.length > 0
+  const currentUserText =
+    hasHistory && req.deltaUserPrompt !== undefined ? req.deltaUserPrompt : req.userPrompt
+
+  const buildUserContent = (text: string): CoreMessage['content'] => {
+    if (validImages.length === 0) return text
+    return [
+      { type: 'text' as const, text },
+      ...validImages.map((img) => ({
+        type: 'image' as const,
+        image: readImageBuffer(img.localPath),
+        mimeType: img.mediaType
+      }))
+    ]
+  }
+
+  if (hasHistory || isAnthropic) {
+    const messages: CoreMessage[] = []
+    if ((req.systemPrompt || '').trim()) {
+      messages.push({
+        role: 'system',
+        content: req.systemPrompt,
+        ...(isAnthropic ? { providerOptions: ANTHROPIC_EPHEMERAL_CACHE_CONTROL } : {})
+      })
+    }
+    history.forEach((turn, idx) => {
+      const isLastHistory = idx === history.length - 1
+      messages.push({
+        role: turn.role,
+        content: turn.content,
+        ...(isAnthropic && isLastHistory
+          ? { providerOptions: ANTHROPIC_EPHEMERAL_CACHE_CONTROL }
+          : {})
+      })
+    })
+    messages.push({
+      role: 'user',
+      content: buildUserContent(currentUserText)
+    } as CoreMessage)
+    return { messages }
+  }
+
+  if (validImages.length > 0) {
+    return {
+      system: req.systemPrompt,
+      messages: [
+        {
+          role: 'user',
+          content: buildUserContent(req.userPrompt)
+        } as CoreMessage
+      ]
+    }
+  }
+
+  return {
+    system: req.systemPrompt,
+    prompt: req.userPrompt
+  }
+}
 
 /**
  * Wraps `fetch` for OpenAI-compatible endpoints so `delta.reasoning_content` /
@@ -727,6 +811,20 @@ export class ApiAgentRunner {
       providerOptions.openai = { reasoningEffort: mapped.nativeValue }
     }
 
+    const validImages = (req.imageAttachments ?? []).filter(
+      (img) => Boolean(img.localPath) && fs.existsSync(img.localPath)
+    )
+    const streamPayload = buildApiStreamPayload(req, validImages)
+    const trackerPromptText = [
+      req.systemPrompt,
+      ...(req.historyMessages ?? []).map((m) => m.content),
+      req.historyMessages && req.historyMessages.length > 0 && req.deltaUserPrompt !== undefined
+        ? req.deltaUserPrompt
+        : req.userPrompt
+    ]
+      .filter(Boolean)
+      .join('\n')
+
     const customContextWindowTokens =
       req.selection.contextWindowOverride ??
       this.store.getApiSecrets()[req.selection.backendId]?.contextWindowTokens
@@ -734,34 +832,10 @@ export class ApiAgentRunner {
       backendId: req.selection.backendId,
       model: resolvedModelId,
       contextWindowTokens: customContextWindowTokens,
-      promptText: `${req.systemPrompt}\n${req.userPrompt}`,
+      promptText: trackerPromptText,
       sessionId: req.sessionId,
       sourceLabel: `${req.selection.backendId} 实时流式估算`
     })
-
-    const validImages = (req.imageAttachments ?? []).filter(
-      (img) => Boolean(img.localPath) && fs.existsSync(img.localPath)
-    )
-    const streamPayload =
-      validImages.length > 0
-        ? {
-            messages: [
-              {
-                role: 'user' as const,
-                content: [
-                  { type: 'text' as const, text: req.userPrompt },
-                  ...validImages.map((img) => ({
-                    type: 'image' as const,
-                    image: fs.readFileSync(img.localPath),
-                    mimeType: img.mediaType
-                  }))
-                ]
-              }
-            ]
-          }
-        : {
-            prompt: req.userPrompt
-          }
 
     let fullText = ''
     let thinkingText = ''
@@ -816,8 +890,10 @@ export class ApiAgentRunner {
     const consumeStream = async (activeTools: typeof tools) => {
       const result = await streamText({
         model,
-        system: req.systemPrompt,
-        ...streamPayload,
+        ...(streamPayload.system !== undefined ? { system: streamPayload.system } : {}),
+        ...(streamPayload.messages
+          ? { messages: streamPayload.messages }
+          : { prompt: streamPayload.prompt ?? req.userPrompt }),
         tools: activeTools,
         maxSteps: req.readOnlyTools ? 12 : 8,
         abortSignal: req.signal,

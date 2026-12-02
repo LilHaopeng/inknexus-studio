@@ -7,11 +7,22 @@ import type {
   StreamChunkEvent
 } from '@shared/types'
 
+export interface AgentHistoryMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
 export interface AgentExecutionRequest {
   requestId: string
   selection: AgentSelection
   systemPrompt: string
   userPrompt: string
+  /** Structured append-only prior turns for API multi-turn messages[] and cache breakpoints. */
+  historyMessages?: AgentHistoryMessage[]
+  /** Current turn prompt only (plus trailing dynamic notes), used with historyMessages or native CLI resume. */
+  deltaUserPrompt?: string
+  /** True when resuming an active native CLI session (sessionId) to avoid re-sending prior history/system prefix. */
+  resumeNativeSession?: boolean
   imageAttachments?: ChatImageAttachment[]
   pureDialogue?: boolean
   readOnlyTools?: boolean

@@ -20,6 +20,7 @@ import type {
   MilestoneStopAt,
   MonitorRecoveryCardPayload,
   PausedWorkflowPayload,
+  ProseReviewTiming,
   QueuedUserMessage,
   ReasoningLevel,
   ReviewMode,
@@ -35,8 +36,11 @@ import type {
   SwarmMemberRole,
   SwarmTaskNode,
   WordCountToleranceMode,
-  WorkflowStepRecord
+  WorkflowStepRecord,
+  WorldOutlineReviewPolicy
 } from '@shared/types'
+import { supportsNativeCliSessionResume } from '../bridge/cli-adapters'
+import type { AgentHistoryMessage } from '../bridge/types'
 import { AppDataStore } from '../storage/appdata-store'
 import {
   extractThinkingTags,
@@ -66,11 +70,14 @@ import {
 } from '@shared/model-families'
 import {
   buildChapterDeliveryDirective,
+  buildReviewPolicyDirective,
   buildStageDeliveryDirective,
   buildWordCountDirective,
   buildWritingStyleDirective,
   computeChapterAllocationSummary,
   formatWordCountToleranceLabel,
+  getProseReviewTimingLabel,
+  getWorldOutlineReviewPolicyLabel,
   getWritingStyleLabel
 } from '@shared/creation-spec'
 import {
@@ -193,6 +200,13 @@ function defaultDraftRelPath(mode: CreationMode): string {
   return '正文/第001章_序幕.md'
 }
 
+function resolveChapterRelPath(mode: CreationMode, chapterIndex: number, firstRelPath: string): string {
+  if (chapterIndex <= 1) return firstRelPath
+  const pad = String(chapterIndex).padStart(3, '0')
+  if (mode === 'drama-script') return `剧本/第${pad}集.md`
+  return `正文/第${pad}章.md`
+}
+
 function extractSuggestedTitle(
   planText: string,
   userMessage: string,
@@ -221,6 +235,38 @@ function extractSuggestedTitle(
   return cleaned || '未命名新作'
 }
 
+export function stripVolatilePlanMetadata(markdown: string): string {
+  return (markdown || '').replace(/^\s*>\s*更新时间：[^\r\n]*\r?\n*/gm, '').trim()
+}
+
+function hashSystemPrompt(text: string): string {
+  return crypto.createHash('sha256').update(text || '').digest('hex').slice(0, 16)
+}
+
+function formatImmutableEntryText(content: string, maxChars: number): string {
+  const clean = (content || '').trim()
+  if (clean.length <= maxChars) return clean
+  return microPruneTurnContent(clean, maxChars)
+}
+
+function normalizeHistoryMessages(raw: AgentHistoryMessage[]): AgentHistoryMessage[] {
+  const merged: AgentHistoryMessage[] = []
+  for (const item of raw) {
+    const content = (item.content || '').trim()
+    if (!content) continue
+    const last = merged[merged.length - 1]
+    if (last && last.role === item.role) {
+      last.content = `${last.content}\n\n${content}`
+    } else {
+      merged.push({ role: item.role, content })
+    }
+  }
+  if (merged.length > 0 && merged[0].role === 'assistant') {
+    merged.unshift({ role: 'user', content: '（历史会话延续）' })
+  }
+  return merged
+}
+
 function formatTranscriptContext(member: SwarmMemberRecord): string {
   const blocks: string[] = []
   if (member.compactedMemory?.summary?.trim()) {
@@ -228,13 +274,13 @@ function formatTranscriptContext(member: SwarmMemberRecord): string {
   }
   const entries = member.transcript
   if (entries.length > 0) {
-    const keepVerbatimStart = Math.max(0, entries.length - 4)
+    // Strictly append-only & index-independent formatting so earlier turns remain byte-identical
+    // across rounds for maximum Prompt Cache prefix hits until compaction triggers.
     const formatted = entries
-      .map((entry, idx) => {
+      .map((entry) => {
         const roleLabel =
           entry.role === 'user' ? '指令' : entry.role === 'assistant' ? member.displayName : '系统'
-        const text =
-          idx < keepVerbatimStart ? microPruneTurnContent(entry.content, 1100) : entry.content
+        const text = formatImmutableEntryText(entry.content, 16_000)
         return `[${roleLabel}] ${text}`
       })
       .join('\n\n')
@@ -243,8 +289,45 @@ function formatTranscriptContext(member: SwarmMemberRecord): string {
   return blocks.join('\n\n')
 }
 
+function buildMemberHistoryMessages(
+  member: SwarmMemberRecord,
+  entries: SwarmMemberRecord['transcript']
+): AgentHistoryMessage[] {
+  const raw: AgentHistoryMessage[] = []
+  if (member.compactedMemory?.summary?.trim()) {
+    raw.push({
+      role: 'user',
+      content: `【已压缩的历史记忆摘要】\n${member.compactedMemory.summary.trim()}`
+    })
+    raw.push({
+      role: 'assistant',
+      content: '已载入历史工作记忆摘要，请继续。'
+    })
+  }
+  for (const entry of entries) {
+    const text = formatImmutableEntryText(entry.content, 16_000)
+    if (!text) continue
+    if (entry.role === 'assistant') {
+      raw.push({ role: 'assistant', content: text })
+    } else if (entry.role === 'system') {
+      raw.push({ role: 'user', content: `[系统] ${text}` })
+    } else {
+      raw.push({ role: 'user', content: text })
+    }
+  }
+  return normalizeHistoryMessages(raw)
+}
+
 export interface InsGroupRunAgentParams {
   sessionId: string
+  /** Existing native CLI conversation/session ID when resuming an active CLI session. */
+  cliSessionId?: string
+  /** True when reusing an active native CLI session so only the new turn delta is sent. */
+  resumeNativeSession?: boolean
+  /** Structured append-only history turns for API adapters and Anthropic cache breakpoints. */
+  historyMessages?: AgentHistoryMessage[]
+  /** Current turn delta prompt (plus trailing dynamic notes), used with historyMessages or CLI resume. */
+  deltaUserPrompt?: string
   member: SwarmMemberRecord
   selection: AgentSelection
   systemPrompt: string
@@ -261,6 +344,7 @@ export interface InsGroupRunAgentParams {
 export interface InsGroupRunAgentResult {
   fullText: string
   thinkingText?: string
+  sessionId?: string
   telemetry?: AgentTelemetrySnapshot
   toolLogs?: ChatToolLogItem[]
   durationMs?: number
@@ -371,6 +455,8 @@ export interface ConfirmPlanAndDispatchInput {
     mode?: CreationMode
     subTemplate?: SubTemplateId
     reviewMode?: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     targetWordCount?: number
     wordCountToleranceMode?: WordCountToleranceMode
     wordCountTolerancePct?: number
@@ -741,15 +827,40 @@ export class InsGroupEngine {
   }
 
   private buildCoordinatorPriorTurns(messages: ChatMessage[]): string[] {
-    const recentVerbatimStart = Math.max(0, messages.length - 6)
-    return messages.map((m, idx) => {
+    // Strictly index-independent per-message formatting so prior turns never mutate as new turns arrive.
+    return messages.map((m) => {
       const label = m.role === 'user' ? '作者' : '总管'
-      const text =
-        idx < recentVerbatimStart
-          ? microPruneTurnContent(m.content, 650)
-          : stripAgentMarkupForDisplay(m.content).slice(0, 900)
+      const clean = stripAgentMarkupForDisplay(m.content)
+      const text = formatImmutableEntryText(clean, 2400)
       return `${label}：${text}`
     })
+  }
+
+  private buildCoordinatorHistoryMessages(
+    summaryText: string | undefined,
+    messages: ChatMessage[]
+  ): AgentHistoryMessage[] {
+    const raw: AgentHistoryMessage[] = []
+    if (summaryText?.trim()) {
+      raw.push({
+        role: 'user',
+        content: `【已压缩的会话记忆摘要】\n${summaryText.trim()}`
+      })
+      raw.push({
+        role: 'assistant',
+        content: '已载入历史记忆摘要，请继续。'
+      })
+    }
+    for (const m of messages) {
+      const clean = stripAgentMarkupForDisplay(m.content)
+      const text = formatImmutableEntryText(clean, 2400)
+      if (!text) continue
+      raw.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: text
+      })
+    }
+    return normalizeHistoryMessages(raw)
   }
 
   private async runCompactionLlm(params: {
@@ -910,6 +1021,7 @@ export class InsGroupEngine {
     session.compactedContext = record
     session.dshSessionId = undefined
     coordinator.sessionId = undefined
+    coordinator.systemPromptHash = undefined
     coordinator.compactedMemory = { ...record }
     coordinator.transcript = keptTail.map((m) => ({
       role: m.role as 'user' | 'assistant',
@@ -1028,6 +1140,7 @@ export class InsGroupEngine {
 
     member.compactedMemory = record
     member.sessionId = undefined
+    member.systemPromptHash = undefined
     member.transcript = trailing ? [...keptTail, trailing] : [...keptTail]
     member.telemetry = this.tokenMeter.recordEstimatedUsage({
       backendId: member.selection.backendId,
@@ -1223,6 +1336,10 @@ export class InsGroupEngine {
     member: SwarmMemberRecord
     systemPrompt: string
     userPrompt: string
+    historyMessages?: AgentHistoryMessage[]
+    deltaUserPrompt?: string
+    transcriptUserContent?: string
+    skipTranscriptHistory?: boolean
     imageAttachments?: ChatImageAttachment[]
     pureDialogue?: boolean
     readOnlyTools?: boolean
@@ -1256,7 +1373,7 @@ export class InsGroupEngine {
     member.updatedAt = Date.now()
     member.transcript.push({
       role: 'user',
-      content: params.userPrompt,
+      content: params.transcriptUserContent ?? params.deltaUserPrompt ?? params.userPrompt,
       timestamp: Date.now()
     })
     this.persistAndEmit(session)
@@ -1339,10 +1456,6 @@ export class InsGroupEngine {
         this.persistAndEmit(session)
       }
 
-      let priorContext = formatTranscriptContext({
-        ...member,
-        transcript: member.transcript.slice(0, -1)
-      })
       const steeringBlock =
         steeringToApply.length > 0
           ? `【作者中途插话引导（最高优先级，请立即按此调整）】\n${steeringToApply
@@ -1358,7 +1471,34 @@ export class InsGroupEngine {
         return parts.join('\n\n')
       }
 
-      let effectiveUserPrompt = buildEffectivePrompt(priorContext)
+      const appendTrailingBlock = (base: string, tail: string): string =>
+        tail ? (base ? `${base}\n\n${tail}` : tail) : base
+
+      let priorContext = ''
+      let effectiveHistoryMessages: AgentHistoryMessage[] = []
+      let effectiveUserPrompt = ''
+      let effectiveDeltaPrompt = ''
+
+      if (params.skipTranscriptHistory) {
+        effectiveHistoryMessages = params.historyMessages ? [...params.historyMessages] : []
+        effectiveUserPrompt = appendTrailingBlock(params.userPrompt, steeringBlock)
+        effectiveDeltaPrompt = appendTrailingBlock(
+          params.deltaUserPrompt ?? params.userPrompt,
+          steeringBlock
+        )
+      } else {
+        const priorEntries = member.transcript.slice(0, -1)
+        priorContext = formatTranscriptContext({
+          ...member,
+          transcript: priorEntries
+        })
+        effectiveHistoryMessages = buildMemberHistoryMessages(member, priorEntries)
+        effectiveUserPrompt = buildEffectivePrompt(priorContext)
+        effectiveDeltaPrompt = appendTrailingBlock(
+          params.deltaUserPrompt ?? params.userPrompt,
+          steeringBlock
+        )
+      }
 
       if (member.role !== 'coordinator') {
         const memberWindow = this.resolveMemberContextWindow(member.selection)
@@ -1402,10 +1542,12 @@ export class InsGroupEngine {
               member.transcript.push(pendingUserEntry)
             }
             this.persistAndEmit(session)
+            const refreshedPrior = member.transcript.slice(0, -1)
             priorContext = formatTranscriptContext({
               ...member,
-              transcript: member.transcript.slice(0, -1)
+              transcript: refreshedPrior
             })
+            effectiveHistoryMessages = buildMemberHistoryMessages(member, refreshedPrior)
             effectiveUserPrompt = buildEffectivePrompt(priorContext)
           }
         }
@@ -1416,6 +1558,15 @@ export class InsGroupEngine {
 
       let rawResult: InsGroupRunAgentResult | string = ''
       let attemptPrompt = effectiveUserPrompt
+      let nativeResumeFallbackUsed = false
+      const effectiveSystemPrompt =
+        member.role !== 'coordinator' &&
+        !params.pureDialogue &&
+        !params.systemPrompt.includes('【墨枢无头创作输出约束')
+          ? `${CREW_DIRECT_OUTPUT_GUARD}\n\n${params.systemPrompt}`
+          : params.systemPrompt
+      const sysHash = hashSystemPrompt(effectiveSystemPrompt)
+      let lastUsedNativeResume = false
 
       const normalizeRawResult = (raw: InsGroupRunAgentResult | string): InsGroupRunAgentResult => {
         const base: InsGroupRunAgentResult =
@@ -1435,7 +1586,21 @@ export class InsGroupEngine {
       while (true) {
         attemptedReasoningLevels.push(activeReasoning)
         collectedToolLogs = []
-        attemptPrompt = retryGuidance ? `${retryGuidance}\n\n${effectiveUserPrompt}` : effectiveUserPrompt
+        const trimmedRetry = retryGuidance.trim()
+        // Keep retryGuidance at the END so prior static history prefix remains cache-identical on retry.
+        attemptPrompt = trimmedRetry
+          ? `${effectiveUserPrompt}\n\n${trimmedRetry}`
+          : effectiveUserPrompt
+        const attemptDeltaPrompt = trimmedRetry
+          ? `${effectiveDeltaPrompt}\n\n${trimmedRetry}`
+          : effectiveDeltaPrompt
+
+        const canResumeNative =
+          !nativeResumeFallbackUsed &&
+          Boolean(member.sessionId) &&
+          member.systemPromptHash === sysHash &&
+          supportsNativeCliSessionResume(member.selection.backendId)
+        lastUsedNativeResume = canResumeNative
 
         let emittedTextChars = 0
         let monitorTriggered = null as MonitorAnomalyEvent | null
@@ -1511,20 +1676,20 @@ export class InsGroupEngine {
         })
         watchdog.start()
 
-        const effectiveSystemPrompt =
-          member.role !== 'coordinator' &&
-          !params.pureDialogue &&
-          !params.systemPrompt.includes('【墨枢无头创作输出约束')
-            ? `${CREW_DIRECT_OUTPUT_GUARD}\n\n${params.systemPrompt}`
-            : params.systemPrompt
-
         try {
           rawResult = await this.runAgentFn({
             sessionId: session.id,
+            cliSessionId: canResumeNative ? member.sessionId : undefined,
+            resumeNativeSession: canResumeNative,
+            historyMessages:
+              !canResumeNative && effectiveHistoryMessages.length > 0
+                ? effectiveHistoryMessages
+                : undefined,
+            deltaUserPrompt: attemptDeltaPrompt,
             member: { ...member, selection: { ...member.selection, reasoning: activeReasoning } },
             selection: { ...member.selection, reasoning: activeReasoning },
             systemPrompt: effectiveSystemPrompt,
-            userPrompt: attemptPrompt,
+            userPrompt: canResumeNative ? attemptDeltaPrompt : attemptPrompt,
             imageAttachments: params.imageAttachments,
             pureDialogue: params.pureDialogue,
             readOnlyTools:
@@ -1553,6 +1718,26 @@ export class InsGroupEngine {
             }
           })
         } catch (attemptErr) {
+          // If resuming an existing native CLI session failed (e.g. expired remote session),
+          // transparently clear sessionId and retry once as a fresh session with full history.
+          if (
+            canResumeNative &&
+            !nativeResumeFallbackUsed &&
+            !controller.signal.aborted &&
+            !pendingStepDown &&
+            !this.preemptedPipelineSessionIds.has(session.id) &&
+            !this.steeringAbortKeys.has(key) &&
+            (member.state as string) !== 'killed' &&
+            (member.state as string) !== 'stopped'
+          ) {
+            member.sessionId = undefined
+            member.systemPromptHash = undefined
+            nativeResumeFallbackUsed = true
+            attemptedReasoningLevels.pop()
+            controller = new AbortController()
+            this.activeControllers.set(key, controller)
+            continue
+          }
           if (
             pendingStepDown &&
             !this.preemptedPipelineSessionIds.has(session.id) &&
@@ -1750,6 +1935,14 @@ export class InsGroupEngine {
 
       const normalized = normalizeRawResult(rawResult)
 
+      if (normalized.sessionId && supportsNativeCliSessionResume(member.selection.backendId)) {
+        member.sessionId = normalized.sessionId
+        member.systemPromptHash = sysHash
+      } else if (!lastUsedNativeResume && member.sessionId && member.systemPromptHash !== sysHash) {
+        member.sessionId = undefined
+        member.systemPromptHash = undefined
+      }
+
       const fullText = normalized.fullText ?? ''
       const thinkingText = normalized.thinkingText ?? ''
       const durationMs = Math.max(normalized.durationMs ?? Date.now() - startedAt, 1)
@@ -1878,6 +2071,14 @@ export class InsGroupEngine {
       plannedChapterCount: input?.creationParams?.plannedChapterCount,
       wordsPerChapter: input?.creationParams?.wordsPerChapter,
       reviewMode: input?.creationParams?.reviewMode ?? cfg.defaultReviewMode ?? 'single',
+      worldOutlineReviewPolicy:
+        input?.creationParams?.worldOutlineReviewPolicy ??
+        cfg.defaultWorldOutlineReviewPolicy ??
+        'follow',
+      proseReviewTiming:
+        input?.creationParams?.proseReviewTiming ??
+        cfg.defaultProseReviewTiming ??
+        'after-complete',
       writingStyle: input?.creationParams?.writingStyle ?? 'auto',
       writingStyleCustom: input?.creationParams?.writingStyleCustom ?? '',
       teamEnabled: true,
@@ -2058,6 +2259,8 @@ export class InsGroupEngine {
       })
     }
     coordinator.transcript = rebuilt
+    coordinator.sessionId = undefined
+    coordinator.systemPromptHash = undefined
     coordinator.roundCount = rebuilt.filter((t) => t.role === 'assistant').length
     const lastAssistant = [...rebuilt].reverse().find((t) => t.role === 'assistant')
     coordinator.lastOutputSnippet = lastAssistant ? lastAssistant.content.slice(0, 180) : undefined
@@ -2092,6 +2295,13 @@ export class InsGroupEngine {
     session.coordinatorSelection = { ...selection }
     const coord = session.members.find((m) => m.role === 'coordinator' && m.state !== 'killed')
     if (coord) {
+      if (
+        coord.selection.backendId !== selection.backendId ||
+        coord.selection.model !== selection.model
+      ) {
+        coord.sessionId = undefined
+        coord.systemPromptHash = undefined
+      }
       coord.selection = { ...selection }
       coord.updatedAt = Date.now()
     }
@@ -2162,7 +2372,7 @@ export class InsGroupEngine {
         if (remaining <= 200) break
         try {
           const read = this.projectManager.readFile(projectRoot, rel)
-          const raw = read.content.trim()
+          const raw = stripVolatilePlanMetadata(read.content)
           if (!raw) continue
           const chunk = raw.length > remaining ? `${raw.slice(0, remaining)}\n...（截断）` : raw
           sections.push(`### ${rel}\n${chunk}`)
@@ -2359,7 +2569,7 @@ export class InsGroupEngine {
     for (const rel of orderedCandidates) {
       if (remaining <= 300) break
       try {
-        const raw = this.projectManager.readFile(projectRoot, rel).content.trim()
+        const raw = stripVolatilePlanMetadata(this.projectManager.readFile(projectRoot, rel).content)
         if (!raw) continue
         const chunk = raw.length > remaining ? `${raw.slice(0, remaining)}\n...（截断）` : raw
         sections.push(`### ${rel}\n${chunk}`)
@@ -2590,8 +2800,8 @@ export class InsGroupEngine {
       if (params.reviewMode === 'single' || params.round === 1) {
         openingSystem =
           params.reviewMode === 'single'
-            ? `你是墨枢独立【世界观审查编辑】（单独审查 · 第 ${roundNum} 轮）。请直接读取项目磁盘中的 \`规划/plan.md\` 与 \`规划/worldplan.md\` / \`设定/世界观/00_核心规则.md\` 做出客观裁决。`
-            : `你是墨枢【世界观一审硬核规则审查员】（高级双审一审 · 第 ${roundNum} 轮）。请直接读取磁盘世界观文档，严格核查规则逻辑与设定闭环。`
+            ? `你是墨枢独立【世界观审查编辑】（单独审查）。请直接读取项目磁盘中的 \`规划/plan.md\` 与 \`规划/worldplan.md\` / \`设定/世界观/00_核心规则.md\` 做出客观裁决。`
+            : `你是墨枢【世界观一审硬核规则审查员】（高级双审一审）。请直接读取磁盘世界观文档，严格核查规则逻辑与设定闭环。`
         focusInstruction = [
           '请严格对照系统提示中的《世界观统一审计标准》审查世界观设定产物：',
           '- 核心规则、力量/代价边界与社会运行逻辑是否自洽闭环，无前后矛盾；',
@@ -2600,7 +2810,7 @@ export class InsGroupEngine {
           '- 注：本环节仅审核世界观设定本身，请勿使用正文文风或单章字数标准苛责设定稿。'
         ].join('\n')
       } else {
-        openingSystem = `你是墨枢【世界观二审质感终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本世界观已通过一审逻辑核查，请直接通读磁盘设定稿并评估其创意辨识度、戏剧冲突张力与可写性。`
+        openingSystem = `你是墨枢【世界观二审质感终审主编】（高级双审终审）。本世界观已通过一审逻辑核查，请直接通读磁盘设定稿并评估其创意辨识度、戏剧冲突张力与可写性。`
         focusInstruction = [
           '请在确保一审规则闭环的前提下，对照《世界观统一审计标准》重点复核：',
           '- 设定是否具备足够戏剧冲突源、成长代价与视觉/氛围锚点；',
@@ -2611,8 +2821,8 @@ export class InsGroupEngine {
       if (params.reviewMode === 'single' || params.round === 1) {
         openingSystem =
           params.reviewMode === 'single'
-            ? `你是墨枢独立【大纲审查编辑】（单独审查 · 第 ${roundNum} 轮）。请直接读取磁盘上的 \`规划/plan.md\`、\`规划/worldplan.md\` 与 \`规划/outlineplan.md\` 审核大纲结构与遵循度。`
-            : `你是墨枢【大纲一审结构与因果审查员】（高级双审一审 · 第 ${roundNum} 轮）。请直接读取磁盘大纲与世界观文件，严格核查结构与一致性。`
+            ? `你是墨枢独立【大纲审查编辑】（单独审查）。请直接读取磁盘上的 \`规划/plan.md\`、\`规划/worldplan.md\` 与 \`规划/outlineplan.md\` 审核大纲结构与遵循度。`
+            : `你是墨枢【大纲一审结构与因果审查员】（高级双审一审）。请直接读取磁盘大纲与世界观文件，严格核查结构与一致性。`
         focusInstruction = [
           '请严格对照系统提示中的《大纲统一审计标准》审查大纲蓝图产物：',
           '- 是否 100% 遵循已落盘的 `规划/worldplan.md` 硬规则，无吃书、设定冲突或因果跳跃；',
@@ -2620,7 +2830,7 @@ export class InsGroupEngine {
           '- **严格检查职责边界**：大纲中不得越界代写大段完整正文或剧本对白稿，若越界请判 REVISE。'
         ].join('\n')
       } else {
-        openingSystem = `你是墨枢【大纲二审节奏与期待感主编】（高级双审终审 · 第 ${roundNum} 轮）。请直接通读磁盘大纲，评估推进张力、反转密度与下游可写性。`
+        openingSystem = `你是墨枢【大纲二审节奏与期待感主编】（高级双审终审）。请直接通读磁盘大纲，评估推进张力、反转密度与下游可写性。`
         focusInstruction = [
           '请在确保一审遵循世界观与篇幅分配的前提下，对照《大纲统一审计标准》重点复核：',
           '- 黄金开篇前三章/前几集是否抓人，冲突升级是否有台阶与爽点回报；',
@@ -2634,8 +2844,8 @@ export class InsGroupEngine {
     } else if (params.reviewMode === 'single' || params.round === 1) {
       openingSystem =
         params.reviewMode === 'single'
-          ? `你是墨枢独立【全维度审查编辑】（单独审查 · 第 ${roundNum} 轮），由作者直接 @ 你前来审核。请直接读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
-          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审 · 第 ${roundNum} 轮），由作者直接 @ 你审核。请直接读取项目磁盘上的 .md 原文件严格核查。`
+          ? `你是墨枢独立【全维度审查编辑】（单独审查），由作者直接 @ 你前来审核。请直接读取项目磁盘上的 .md 设定/大纲/正文原文件，独立做出客观裁决。`
+          : `你是墨枢【一审硬核逻辑与规范审查员】（高级双审一审），由作者直接 @ 你审核。请直接读取项目磁盘上的 .md 原文件严格核查。`
       focusInstruction = [
         '请严格按照系统提示中的《统一审查规范》核查全部 7 项指标，尤其重点卡关：',
         '- 逻辑性与时间线/信息差漏洞；',
@@ -2647,7 +2857,7 @@ export class InsGroupEngine {
           : '- 剧情推进节奏与章节末尾钩子/推力。'
       ].join('\n')
     } else {
-      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审 · 第 ${roundNum} 轮）。本稿已通过一审基础逻辑与规范检查，请直接通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
+      openingSystem = `你是墨枢【二审资深主笔终审主编】（高级双审终审）。本稿已通过一审基础逻辑与规范检查，请直接通读项目磁盘上的 .md 设定与成稿，用高标准读者与资深编辑眼光进行最终把关。`
       focusInstruction = [
         '请在确保一审已对齐大纲与世界观的前提下，对照系统提示中的《统一审查规范》重点复核：',
         '- 文风定调与文字流畅性（母语语感、去 AI 工业套话与空洞心理说明）；',
@@ -2683,7 +2893,8 @@ export class InsGroupEngine {
       params.chapterDirective ? `\n【本阶段规模与结构约束】\n${params.chapterDirective}` : '',
       params.diskManifest
         ? `\n【待审目标目录与磁盘 .md 文件清单（请直接读取磁盘文件原文审查）】\n${params.diskManifest}`
-        : `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext ?? ''}`
+        : `\n【项目磁盘实存 .md 文件（优先核查对象）】\n${params.diskFilesContext ?? ''}`,
+      `\n【当前审校轮次】第 ${roundNum} 轮`
     ]
       .filter(Boolean)
       .join('\n')
@@ -2840,10 +3051,14 @@ export class InsGroupEngine {
       plannedChapterCount,
       wordsPerChapter,
       reviewMode,
+      worldOutlineReviewPolicy,
+      proseReviewTiming,
       projectTitle,
       writingStyle,
       writingStyleCustom
     } = session.creationParams
+    const effectiveWoReviewPolicy: WorldOutlineReviewPolicy = worldOutlineReviewPolicy ?? 'follow'
+    const effectiveProseTiming: ProseReviewTiming = proseReviewTiming ?? 'after-complete'
     const styleDirective = buildWritingStyleDirective(writingStyle, writingStyleCustom, mode)
     const styleLabel = getWritingStyleLabel(writingStyle, writingStyleCustom, mode)
     const wordCountDirective = buildWordCountDirective(
@@ -2857,7 +3072,13 @@ export class InsGroupEngine {
       deliveryChapterCount,
       chapterAllocationMode,
       plannedChapterCount,
-      wordsPerChapter
+      wordsPerChapter,
+      proseReviewTiming: effectiveProseTiming
+    })
+    const reviewPolicyDirective = buildReviewPolicyDirective({
+      reviewMode,
+      worldOutlineReviewPolicy: effectiveWoReviewPolicy,
+      proseReviewTiming: effectiveProseTiming
     })
     const toleranceLabel = formatWordCountToleranceLabel(wordCountToleranceMode, wordCountTolerancePct)
 
@@ -2869,7 +3090,7 @@ export class InsGroupEngine {
 
     const specRuleLines = isGenreLocked
       ? [
-          `3. 当前设定倾向（请尊重对话中作者新敲定的调整）：体裁=${mode}，模板=${subTemplate}，文风=${styleLabel}，目标字数=${targetWordCount}（${toleranceLabel}），审查级别=${reviewMode}；`,
+          `3. 当前设定倾向（请尊重对话中作者新敲定的调整）：体裁=${mode}，模板=${subTemplate}，文风=${styleLabel}，目标字数=${targetWordCount}（${toleranceLabel}），审查级别=${reviewMode}（${reviewPolicyDirective}）；`,
           `4. ${styleDirective}`,
           `5. ${wordCountDirective}`,
           chapterDeliveryDirective ? `   章节交付与分配约束：${chapterDeliveryDirective}` : ''
@@ -2898,7 +3119,7 @@ export class InsGroupEngine {
       ...specRuleLines,
       ...roleBoundaryLines,
       '6. **何时弹出立项确认卡（由你自主判断）**：当且仅当作者已经明确同意方案、拍板准备正式建项/动笔，或清晰指令“就按这个开写 / 确定了 / 开始吧 / 生成企划确认卡”且尚未建立项目时，才在回复末尾**单独成行**输出一个原始 XML 控制标签（必须完整保留 `<inknexus_confirm_plan>` 和 `</inknexus_confirm_plan>` 尖括号，严禁使用反引号 `` ` `` 或 Markdown 代码块包裹）：',
-      '<inknexus_confirm_plan>{"title":"拟定书名","mode":"long-novel|short-webnovel|drama-script","subTemplate":"long-webnovel|long-standard|long-deep|short-flash|short-microdrama|drama-ai-real|drama-comic|drama-shadiao","targetWordCount":100000,"wordCountToleranceMode":"pm-10|pm-20|at-least|at-most|unlimited","deliveryBatchMode":"full-work|custom-chapters","deliveryChapterCount":3,"chapterAllocationMode":"auto|by-chapter-count|by-words-per-chapter","plannedChapterCount":10,"wordsPerChapter":2000,"needsWorldArchitect":false,"needsOutlineArchitect":false,"stopAfterStage":"world|outline|full","writingStyle":"auto|cold-sketch|...|custom","writingStyleCustom":"自定义文风描述(可选)","reviewMode":"self|single|advanced","workflowSteps":["制作和补全世界观","完善内容大纲","作者规划写作","审查中"],"summary":"依据上述对话敲定的核心卖点、主角设定、主线节拍与写作分工摘要"}</inknexus_confirm_plan>',
+      '<inknexus_confirm_plan>{"title":"拟定书名","mode":"long-novel|short-webnovel|drama-script","subTemplate":"long-webnovel|long-standard|long-deep|short-flash|short-microdrama|drama-ai-real|drama-comic|drama-shadiao","targetWordCount":100000,"wordCountToleranceMode":"pm-10|pm-20|at-least|at-most|unlimited","deliveryBatchMode":"full-work|custom-chapters","deliveryChapterCount":3,"chapterAllocationMode":"auto|by-chapter-count|by-words-per-chapter","plannedChapterCount":10,"wordsPerChapter":2000,"needsWorldArchitect":false,"needsOutlineArchitect":false,"stopAfterStage":"world|outline|full","writingStyle":"auto|cold-sketch|...|custom","writingStyleCustom":"自定义文风描述(可选)","reviewMode":"self|single|advanced","worldOutlineReviewPolicy":"follow|skip","proseReviewTiming":"after-complete|per-chapter","workflowSteps":["制作和补全世界观","完善内容大纲","作者规划写作","审查中"],"summary":"依据上述对话敲定的核心卖点、主角设定、主线节拍与写作分工摘要"}</inknexus_confirm_plan>',
       '（注意：一旦输出 `<inknexus_confirm_plan>`，里面每一个字段都必须严格反映你们在多轮对话中已讨论确认过的分工、阶段断点 `stopAfterStage` 与具体设定；仅在作品确实需要梳理世界观或大纲时再将 `needsWorldArchitect` / `needsOutlineArchitect` 设为 `true`，`workflowSteps` 可按当前作品需求自拟清晰步骤名称。）',
       '7. **成员指挥权（当作者中途插话或监察哨报告成员卡死/死循环时使用）**：若需要立即中断、终止或切换某个成员的模型，可在回复末尾输出隐藏指令：`<inknexus_crew_action>{"action":"interrupt|kill|replace_model|resume","targetRole":"world-architect|outline-architect|writer|reviewer1|reviewer2","backendId":"可选","model":"可选","reason":"原因"}</inknexus_crew_action>`。',
       '8. 当前为纯文字对话策划与灵感探讨轮次，严禁调用任何终端命令（run_command / bash / powershell）或磁盘写入工具；请直接基于作者提供的文字与随附图片素材用中文回复。',
@@ -2913,13 +3134,15 @@ export class InsGroupEngine {
       ? `【引用${userChatMsg.quote.role === 'user' ? '作者之前消息' : '总管之前回复'}】\n> ${userChatMsg.quote.excerpt}\n\n`
       : ''
     const currentTurnText = `${quotePrefix}${userChatMsg.content}`
-    const statusHeader = params.crewStatusNote ? `${params.crewStatusNote}\n\n` : ''
+    const statusFooter = (params.crewStatusNote || '').trim()
 
+    // Strict "Static First, Dynamic Last" layout:
+    // Compacted summary -> immutable prior turns -> current user turn -> dynamic crew status snapshot at the very END.
     const buildCoordPromptText = (
       summaryText: string | undefined,
       turns: string[],
       latestContent: string,
-      headerText: string
+      trailingStatusNote: string
     ): string => {
       const blocks: string[] = []
       if (summaryText?.trim()) {
@@ -2930,16 +3153,28 @@ export class InsGroupEngine {
       }
       if (blocks.length > 0) {
         blocks.push(`【作者本轮最新消息】\n${latestContent}`)
-        return `${headerText}${blocks.join('\n\n')}`
+      } else {
+        blocks.push(latestContent)
       }
-      return `${headerText}${latestContent}`
+      if (trailingStatusNote.trim()) {
+        blocks.push(trailingStatusNote.trim())
+      }
+      return blocks.join('\n\n')
     }
 
+    const buildCoordDeltaText = (latestContent: string, trailingStatusNote: string): string =>
+      trailingStatusNote.trim() ? `${latestContent}\n\n${trailingStatusNote.trim()}` : latestContent
+
+    let coordHistoryMessages = this.buildCoordinatorHistoryMessages(
+      session.compactedContext?.summary,
+      eligiblePrior
+    )
+    let coordDeltaPrompt = buildCoordDeltaText(currentTurnText, statusFooter)
     let contextualUserPrompt = buildCoordPromptText(
       session.compactedContext?.summary,
       priorTurns,
       currentTurnText,
-      statusHeader
+      statusFooter
     )
 
     const coordWindow = this.resolveMemberContextWindow(coordinator.selection)
@@ -3028,11 +3263,16 @@ export class InsGroupEngine {
           compacted.compactedThroughMessageId
         )
         priorTurns = this.buildCoordinatorPriorTurns(eligiblePrior)
+        coordHistoryMessages = this.buildCoordinatorHistoryMessages(
+          compacted.summary,
+          eligiblePrior
+        )
+        coordDeltaPrompt = buildCoordDeltaText(currentTurnText, statusFooter)
         contextualUserPrompt = buildCoordPromptText(
           compacted.summary,
           priorTurns,
           currentTurnText,
-          statusHeader
+          statusFooter
         )
       }
     }
@@ -3045,6 +3285,9 @@ export class InsGroupEngine {
 
     for (let steerAttempt = 0; steerAttempt <= 3; steerAttempt++) {
       let attemptUserPrompt = contextualUserPrompt
+      let attemptHistoryMessages = coordHistoryMessages
+      let attemptDeltaPrompt = coordDeltaPrompt
+      let attemptTranscriptContent = currentTurnText
       let attemptImages = userChatMsg.imageAttachments
       if (steerAttempt > 0) {
         const latestSess = this.store.getAgentSession(session.id) ?? session
@@ -3056,11 +3299,17 @@ export class InsGroupEngine {
         )
         const latestPrior = this.buildCoordinatorPriorTurns(latestEligible)
         const latestSnap = this.buildCrewStatusSnapshot(latestSess)
+        attemptHistoryMessages = this.buildCoordinatorHistoryMessages(
+          latestSess.compactedContext?.summary,
+          latestEligible
+        )
+        attemptTranscriptContent = latestUser.content
+        attemptDeltaPrompt = buildCoordDeltaText(latestUser.content, latestSnap)
         attemptUserPrompt = buildCoordPromptText(
           latestSess.compactedContext?.summary,
           latestPrior,
           latestUser.content,
-          latestSnap ? `${latestSnap}\n\n` : ''
+          latestSnap
         )
         attemptImages = latestUser.imageAttachments ?? userChatMsg.imageAttachments
       }
@@ -3070,6 +3319,10 @@ export class InsGroupEngine {
           member: coordinator,
           systemPrompt: planningSystemPrompt,
           userPrompt: attemptUserPrompt,
+          historyMessages: attemptHistoryMessages,
+          deltaUserPrompt: attemptDeltaPrompt,
+          transcriptUserContent: attemptTranscriptContent,
+          skipTranscriptHistory: true,
           imageAttachments: attemptImages,
           pureDialogue: true,
           webSearchEnabled: params.webSearchEnabled,
@@ -3141,6 +3394,10 @@ export class InsGroupEngine {
       const cardStyle: string | undefined = directive.writingStyle ?? writingStyle
       const cardStyleCustom: string | undefined = directive.writingStyleCustom ?? writingStyleCustom
       const cardReview: ReviewMode = directive.reviewMode ?? reviewMode
+      const cardWoReviewPolicy: WorldOutlineReviewPolicy =
+        directive.worldOutlineReviewPolicy ?? effectiveWoReviewPolicy
+      const cardProseTiming: ProseReviewTiming =
+        directive.proseReviewTiming ?? effectiveProseTiming
       const suggestedTitle =
         directive.title || extractSuggestedTitle(cleanReplyText, userChatMsg.content, projectTitle)
 
@@ -3159,6 +3416,8 @@ export class InsGroupEngine {
         writingStyle: cardStyle,
         writingStyleCustom: cardStyleCustom,
         reviewMode: cardReview,
+        worldOutlineReviewPolicy: cardWoReviewPolicy,
+        proseReviewTiming: cardProseTiming,
         projectTitle: suggestedTitle
       }
 
@@ -3187,6 +3446,8 @@ export class InsGroupEngine {
         writingStyle: cardStyle,
         writingStyleCustom: cardStyleCustom,
         reviewMode: cardReview,
+        worldOutlineReviewPolicy: cardWoReviewPolicy,
+        proseReviewTiming: cardProseTiming,
         suggestedTitle,
         executePrompt: consolidatedPrompt,
         ...(directive.workflowSteps ? { workflowSteps: directive.workflowSteps } : {}),
@@ -3316,6 +3577,8 @@ export class InsGroupEngine {
         mode: session.creationParams.mode,
         subTemplate: session.creationParams.subTemplate,
         reviewMode: session.creationParams.reviewMode,
+        worldOutlineReviewPolicy: session.creationParams.worldOutlineReviewPolicy ?? 'follow',
+        proseReviewTiming: session.creationParams.proseReviewTiming ?? 'after-complete',
         projectRoot: session.activeProjectRoot,
         entryRelPath: defaultDraftRelPath(session.creationParams.mode),
         isNewProject: false,
@@ -3552,6 +3815,16 @@ export class InsGroupEngine {
       input.overrides?.subTemplate ?? card.subTemplate ?? session.creationParams.subTemplate
     const reviewMode: ReviewMode =
       input.overrides?.reviewMode ?? card.reviewMode ?? session.creationParams.reviewMode
+    const worldOutlineReviewPolicy: WorldOutlineReviewPolicy =
+      input.overrides?.worldOutlineReviewPolicy ??
+      card.worldOutlineReviewPolicy ??
+      session.creationParams.worldOutlineReviewPolicy ??
+      'follow'
+    const proseReviewTiming: ProseReviewTiming =
+      input.overrides?.proseReviewTiming ??
+      card.proseReviewTiming ??
+      session.creationParams.proseReviewTiming ??
+      'after-complete'
     const targetWordCount =
       input.overrides?.targetWordCount ?? card.targetWordCount ?? session.creationParams.targetWordCount
     const wordCountToleranceMode =
@@ -3615,6 +3888,8 @@ export class InsGroupEngine {
     card.mode = mode
     card.subTemplate = subTemplate
     card.reviewMode = reviewMode
+    card.worldOutlineReviewPolicy = worldOutlineReviewPolicy
+    card.proseReviewTiming = proseReviewTiming
     card.targetWordCount = targetWordCount
     card.wordCountToleranceMode = wordCountToleranceMode
     card.wordCountTolerancePct = wordCountTolerancePct
@@ -3635,6 +3910,8 @@ export class InsGroupEngine {
       mode,
       subTemplate,
       reviewMode,
+      worldOutlineReviewPolicy,
+      proseReviewTiming,
       targetWordCount,
       wordCountToleranceMode,
       wordCountTolerancePct,
@@ -3701,6 +3978,8 @@ export class InsGroupEngine {
       mode,
       subTemplate,
       reviewMode,
+      worldOutlineReviewPolicy,
+      proseReviewTiming,
       projectRoot,
       entryRelPath,
       executePrompt: card.executePrompt,
@@ -3774,6 +4053,10 @@ export class InsGroupEngine {
       mode: rc.mode,
       subTemplate: rc.subTemplate,
       reviewMode: rc.reviewMode,
+      worldOutlineReviewPolicy:
+        rc.worldOutlineReviewPolicy ?? session.creationParams.worldOutlineReviewPolicy ?? 'follow',
+      proseReviewTiming:
+        rc.proseReviewTiming ?? session.creationParams.proseReviewTiming ?? 'after-complete',
       projectRoot: rc.projectRoot,
       entryRelPath: rc.entryRelPath,
       executePrompt: appendedPrompt,
@@ -3793,6 +4076,8 @@ export class InsGroupEngine {
     mode: CreationMode
     subTemplate: SubTemplateId
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     projectRoot: string
     entryRelPath: string
     isNewProject?: boolean
@@ -3826,9 +4111,17 @@ export class InsGroupEngine {
       maxRevisions,
       projectCardMsg
     } = cfg
+    const worldOutlineReviewPolicy: WorldOutlineReviewPolicy =
+      cfg.worldOutlineReviewPolicy ?? session.creationParams.worldOutlineReviewPolicy ?? 'follow'
+    const proseReviewTiming: ProseReviewTiming =
+      cfg.proseReviewTiming ?? session.creationParams.proseReviewTiming ?? 'after-complete'
     const stopAfterStage: MilestoneStopAt = cfg.stopAfterStage ?? 'full'
     const runWriter = cfg.runWriter !== false
     const runReview = cfg.runReview !== false
+    const shouldReviewWorldOutline =
+      runReview &&
+      (reviewMode === 'single' || reviewMode === 'advanced') &&
+      worldOutlineReviewPolicy !== 'skip'
     const changedFiles = cfg.changedFiles ?? new Set<string>()
     const coordinator = this.ensureMember(session, 'coordinator', session.coordinatorSelection)
 
@@ -3930,7 +4223,7 @@ export class InsGroupEngine {
         updatedAt: now
       })
       let worldLastId = worldTaskId
-      if (reviewer1) {
+      if (shouldReviewWorldOutline && reviewer1) {
         worldReview1Task = {
           id: `task_wr1_${now}_${crypto.randomBytes(2).toString('hex')}`,
           title: reviewMode === 'advanced' ? '世界观一审审查' : '世界观审查',
@@ -3946,7 +4239,7 @@ export class InsGroupEngine {
         newTasks.push(worldReview1Task)
         worldLastId = worldReview1Task.id
       }
-      if (reviewer2) {
+      if (shouldReviewWorldOutline && reviewer2) {
         worldReview2Task = {
           id: `task_wr2_${now}_${crypto.randomBytes(2).toString('hex')}`,
           title: '世界观终审审查',
@@ -3982,7 +4275,7 @@ export class InsGroupEngine {
         updatedAt: now
       })
       let outlineLastId = outlineTaskId
-      if (reviewer1) {
+      if (shouldReviewWorldOutline && reviewer1) {
         outlineReview1Task = {
           id: `task_or1_${now}_${crypto.randomBytes(2).toString('hex')}`,
           title: reviewMode === 'advanced' ? '大纲一审审查' : '大纲审查',
@@ -3998,7 +4291,7 @@ export class InsGroupEngine {
         newTasks.push(outlineReview1Task)
         outlineLastId = outlineReview1Task.id
       }
-      if (reviewer2) {
+      if (shouldReviewWorldOutline && reviewer2) {
         outlineReview2Task = {
           id: `task_or2_${now}_${crypto.randomBytes(2).toString('hex')}`,
           title: '大纲终审审查',
@@ -4293,7 +4586,7 @@ export class InsGroupEngine {
           `- **篇幅与章节规划**：${allocationSummary.label}`,
           chapterDeliveryDirective ? `- **交付与字数约束**：${chapterDeliveryDirective}` : '',
           `- **文风基调**：${writerStyleDirective}`,
-          `- **审查机制**：${reviewMode}`,
+          `- **审查机制**：${reviewMode}（大纲/世界观：${getWorldOutlineReviewPolicyLabel(worldOutlineReviewPolicy)}；正文审查时机：${getProseReviewTimingLabel(proseReviewTiming)}）`,
           `- **协同角色**：${activeRolesList.join(' → ') || '总管直出'}`,
           `- **阶段验收断点**：${stopAfterStage === 'world' ? '仅完成世界观后暂停验收' : stopAfterStage === 'outline' ? '完成世界观+大纲后暂停验收' : '全流程完成至正文与审查交付'}`,
           '',
@@ -4607,14 +4900,18 @@ export class InsGroupEngine {
           '1. 严格按照项目磁盘中的 `规划/plan.md` 与下方核心需求工作，仅负责输出可落地的世界规则、势力体系、力量代价、关键场景与人物/资产设定，**严禁越界编写分章/分集剧情大纲，严禁代写任何小说正文或剧本台词**；',
           '2. **防复读原则**：禁止在思考或输出中重复复述同一分析，结论明确后立即输出完整定稿；',
           '【自我验收清单】',
-          reviewMode === 'self'
-            ? '- 请在输出终稿前完成冷静自审：核查规则与代价是否自洽闭环、势力与资产要素是否足够支撑全书规模、全文是否完全不含大纲分章表与正文/对白切片，自审合格后直接交付；'
-            : '- 输出前自检：规则闭环、代价清晰、设定资产完整，且无越界大纲或正文内容；',
+          worldOutlineReviewPolicy === 'skip'
+            ? '- 当前已设为「大纲/世界观不审查」，请确保规则闭环、代价清晰、设定资产完整且无越界大纲或正文内容后直接交付；'
+            : reviewMode === 'self'
+              ? '- 请在输出终稿前完成冷静自审：核查规则与代价是否自洽闭环、势力与资产要素是否足够支撑全书规模、全文是否完全不含大纲分章表与正文/对白切片，自审合格后直接交付；'
+              : '- 输出前自检：规则闭环、代价清晰、设定资产完整，且无越界大纲或正文内容；',
           '【交付与交接方式】',
           `- **工具与直出硬性约束**：严禁调用 \`write_to_file\`、\`replace_file_content\`、\`run_command\` 等写文件或命令行工具！只需直接输出纯净完整的 Markdown 设定文档正文，系统会自动为你落盘至 \`${wTask.targetRelPath ?? '设定/世界观/00_核心规则.md'}\` 与 \`规划/worldplan.md\`；`,
-          reviewer1
+          shouldReviewWorldOutline && reviewer1
             ? `- 落盘后系统将自动转交 @${reviewer1.displayName} 审核，审查 PASS 后由总管交接给${outlineArch ? '大纲工程师' : '作者'}。`
-            : `- 自审定稿落盘后将自动交接给${outlineArch ? '大纲工程师' : '作者'}。`,
+            : worldOutlineReviewPolicy === 'skip'
+              ? `- 落盘后将跳过世界观审查，直接交接给${outlineArch ? '大纲工程师' : '作者'}。`
+              : `- 自审定稿落盘后将自动交接给${outlineArch ? '大纲工程师' : '作者'}。`,
           `仅当遇到阻塞下游工作的重大设定缺口时才可在文末附带 \`<inknexus_peer>{"to":"${outlineArch ? 'outline-architect' : 'writer'}","message":"..."}</inknexus_peer>\`；常规阶段交接由系统自动完成，请勿额外发送 \`<inknexus_peer>\`。`
         ].join('\n')
 
@@ -4734,11 +5031,16 @@ export class InsGroupEngine {
             toRole: nextAfterWorld.role,
             kind: 'draft',
             modelLabel: `${worldArch.selection.backendId}/${worldArch.selection.model}`,
-            content: `已完成世界观自审定稿并写入 \`规划/worldplan.md\`（约 ${cleanWorldText.length} 字），交接给 @${nextAfterWorld.displayName}。`
+            content:
+              worldOutlineReviewPolicy === 'skip'
+                ? `已完成世界观定稿并写入 \`规划/worldplan.md\`（约 ${cleanWorldText.length} 字），已按设置跳过世界观审查，直接交接给 @${nextAfterWorld.displayName}。`
+                : `已完成世界观自审定稿并写入 \`规划/worldplan.md\`（约 ${cleanWorldText.length} 字），交接给 @${nextAfterWorld.displayName}。`
           })
           if (stopAfterStage !== 'world') {
             pushCoordinatorReceipt(
-              `已完成世界观撰写与自审（已落盘 \`规划/worldplan.md\`），交由「${nextAfterWorld.displayName}」处理。`
+              worldOutlineReviewPolicy === 'skip'
+                ? `已完成世界观撰写（已按设置跳过审查，落盘 \`规划/worldplan.md\`），交由「${nextAfterWorld.displayName}」处理。`
+                : `已完成世界观撰写与自审（已落盘 \`规划/worldplan.md\`），交由「${nextAfterWorld.displayName}」处理。`
             )
           }
         }
@@ -4752,7 +5054,7 @@ export class InsGroupEngine {
             id: `chk_world_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
             stage: 'world',
             title: `《${title}》世界观阶段已完成 · 等待验收`,
-            summary: `世界观工程师已输出核心规则并${reviewer1 ? '完成审查定稿' : '落盘保存'}（${cleanWorldText.replace(/\s+/g, '').length} 字），请点击下方文件审阅细节。确认无误后可继续推进${outlineArch ? '大纲工程' : '正文写作'}。`,
+            summary: `世界观工程师已输出核心规则并${shouldReviewWorldOutline && reviewer1 ? '完成审查定稿' : '落盘保存'}（${cleanWorldText.replace(/\s+/g, '').length} 字），请点击下方文件审阅细节。确认无误后可继续推进${outlineArch ? '大纲工程' : '正文写作'}。`,
             artifactPaths: artifacts,
             nextStageLabel: outlineArch ? '大纲工程师规划结构' : '作者规划写作与审查交付',
             status: 'pending',
@@ -4761,6 +5063,8 @@ export class InsGroupEngine {
               mode,
               subTemplate,
               reviewMode,
+              worldOutlineReviewPolicy,
+              proseReviewTiming,
               projectRoot,
               entryRelPath,
               executePrompt: distilledBrief || executePrompt,
@@ -4809,7 +5113,9 @@ export class InsGroupEngine {
         let savedWorldPlanText = ''
         if (!worldArch) {
           try {
-            savedWorldPlanText = this.projectManager.readFile(projectRoot, '规划/worldplan.md').content.trim()
+            savedWorldPlanText = stripVolatilePlanMetadata(
+              this.projectManager.readFile(projectRoot, '规划/worldplan.md').content
+            )
           } catch {
             savedWorldPlanText = ''
           }
@@ -4826,14 +5132,18 @@ export class InsGroupEngine {
           '1. 请严格依据 `规划/plan.md`（及已有 `规划/worldplan.md`）输出清晰可执行的剧情推进大纲、卡点节奏与章节字数计划，**严禁代写完整小说正文或具体剧本台词稿**；',
           '2. **防复读原则**：禁止在思考或输出中重复循环同一段大纲推演，确定结构后立即输出最终结构化大纲；',
           '【自我验收清单】',
-          reviewMode === 'self'
-            ? '- 请在输出终稿前完成冷静自审：核查是否 100% 遵循世界观硬规则（零吃书）、总章数/单章字数与重点前期卡点节奏是否清晰可执行、全文是否不含完整正文成稿，自审合格后直接交付；'
-            : '- 输出前自检：不违反世界观规则、章节体量与前期卡点完整、无越界正文成稿；',
+          worldOutlineReviewPolicy === 'skip'
+            ? '- 当前已设为「大纲/世界观不审查」，请确保 100% 遵循世界观硬规则、章节体量与前期卡点完整且无越界正文成稿后直接交付；'
+            : reviewMode === 'self'
+              ? '- 请在输出终稿前完成冷静自审：核查是否 100% 遵循世界观硬规则（零吃书）、总章数/单章字数与重点前期卡点节奏是否清晰可执行、全文是否不含完整正文成稿，自审合格后直接交付；'
+              : '- 输出前自检：不违反世界观规则、章节体量与前期卡点完整、无越界正文成稿；',
           '【交付与交接方式】',
           `- **工具与直出硬性约束**：严禁调用 \`write_to_file\`、\`replace_file_content\`、\`run_command\` 等写文件或命令行工具！只需直接输出结构化纯净 Markdown 大纲正文，系统会自动为你落盘至 \`${oTask.targetRelPath || '大纲/01_故事架构.md'}\` 与 \`规划/outlineplan.md\`；`,
-          reviewer1
+          shouldReviewWorldOutline && reviewer1
             ? `- 落盘后系统将自动转交 @${reviewer1.displayName} 审核，审查 PASS 后交由作者正式动笔。`
-            : '- 自审定稿落盘后将自动交由作者正式动笔。',
+            : worldOutlineReviewPolicy === 'skip'
+              ? '- 落盘后将跳过大纲审查，直接交由作者正式动笔。'
+              : '- 自审定稿落盘后将自动交由作者正式动笔。',
           '仅当发现世界观规则存在阻塞性缺口或逻辑冲突时才在文末附带 `<inknexus_peer>{"to":"world-architect","message":"具体核对问题"}</inknexus_peer>`；常规交接请勿额外发送 `<inknexus_peer>`。'
         ].join('\n')
 
@@ -4951,11 +5261,16 @@ export class InsGroupEngine {
             toRole: 'writer',
             kind: 'draft',
             modelLabel: `${outlineArch.selection.backendId}/${outlineArch.selection.model}`,
-            content: `已完成大纲与开篇卡点规划并写入 \`规划/outlineplan.md\`（约 ${cleanOutlineText.length} 字），交接给 @${writer.displayName}。`
+            content:
+              worldOutlineReviewPolicy === 'skip'
+                ? `已完成大纲与开篇卡点规划并写入 \`规划/outlineplan.md\`（约 ${cleanOutlineText.length} 字），已按设置跳过大纲审查，直接交接给 @${writer.displayName}。`
+                : `已完成大纲与开篇卡点规划并写入 \`规划/outlineplan.md\`（约 ${cleanOutlineText.length} 字），交接给 @${writer.displayName}。`
           })
           if (stopAfterStage !== 'outline' && runWriter) {
             pushCoordinatorReceipt(
-              `已完成大纲规划与自审（已落盘 \`规划/outlineplan.md\`），交由「${writer.displayName}」开始撰写正文。`
+              worldOutlineReviewPolicy === 'skip'
+                ? `已完成大纲规划（已按设置跳过审查，落盘 \`规划/outlineplan.md\`），交由「${writer.displayName}」开始撰写正文。`
+                : `已完成大纲规划与自审（已落盘 \`规划/outlineplan.md\`），交由「${writer.displayName}」开始撰写正文。`
             )
           }
         }
@@ -4978,6 +5293,8 @@ export class InsGroupEngine {
               mode,
               subTemplate,
               reviewMode,
+              worldOutlineReviewPolicy,
+              proseReviewTiming,
               projectRoot,
               entryRelPath,
               executePrompt: distilledBrief || executePrompt,
@@ -5033,12 +5350,17 @@ export class InsGroupEngine {
           ? `\n【作者自审模式专项指令（请完成正文后立刻切换冷静自审视角按以下规范逐项自检）】\n${selfStandards.content.slice(0, 2500)}`
           : ''
 
+      const proseTimingInstruction =
+        proseReviewTiming === 'per-chapter'
+          ? '当前正文审查时机已设为「每章写完检查一次」：请按章推进，每写完一章即由系统/审查员进行检查后再继续下一章。'
+          : '当前正文审查时机已设为「完整写完后审查」：无需强制每章单独审查，请完整写完本轮全部目标章节后再统一提交审查。'
+
       let currentDraft = existingDiskContext
       const writerSystem = [
         `你是专业中文小说与剧本作者，负责作品《${title}》（模式：${mode}）。请严格对照已落盘的 \`规划/plan.md\`${worldArch || existingDiskContext.includes('worldplan.md') ? '、世界观设定' : ''}${outlineArch || existingDiskContext.includes('outlineplan.md') ? '与大纲蓝图' : ''}，直接输出纯净、高质量正文内容（严禁夹杂控制标签或工程编号，禁止在思考或正文中死循环复读）。`,
         writerStyleDirective,
         chapterDeliveryDirective ? `【本阶段正文交付与篇幅约束】\n${chapterDeliveryDirective}` : '',
-        '【自我验收与交接方式】\n- 写完前自检：剧情承接已落盘世界观与大纲无吃书，单章篇幅与交付章节数达标，文风自然无套话；\n- **工具与直出硬性约束**：严禁调用 `write_to_file`、`replace_file_content`、`run_command` 等写文件或命令行工具！只需直接输出纯净正文 Markdown，系统自动落盘并按设定流程提交审查或汇总交付。',
+        `【自我验收与交接方式】\n- ${proseTimingInstruction}\n- 写完前自检：剧情承接已落盘世界观与大纲无吃书，单章篇幅与交付章节数达标，文风自然无套话；\n- **工具与直出硬性约束**：严禁调用 \`write_to_file\`、\`replace_file_content\`、\`run_command\` 等写文件或命令行工具！只需直接输出纯净正文 Markdown，系统自动落盘并按设定流程提交审查或汇总交付。`,
         worldArch || outlineArch
           ? '若正文落笔中发现世界观或大纲缺口，可附带 `<inknexus_peer>{"to":"world-architect|outline-architect","message":"..."}</inknexus_peer>` 沟通。'
           : '',
@@ -5047,394 +5369,558 @@ export class InsGroupEngine {
         .filter(Boolean)
         .join('\n\n')
 
-      if (runWriter) {
-        currentStage = 'draft'
-        currentSubStage = 'draft'
-        // 3. Writer initial draft
-        const draftStart = Date.now()
-        syncLiveStep(draftTask.id, { status: 'in_progress', startedAt: draftStart }, draftTask.title)
-        const initialDraftRes = await this.invokeMember({
-          session,
-          member: writer,
-          systemPrompt: writerSystem,
-          userPrompt: `请根据以下企划与磁盘规划撰写《${title}》开篇稿件：\n${distilledBrief || executePrompt}${architectContext}`,
-          taskTitle: draftTask.title,
-          onStreamEvent: cfg.onStreamEvent
-        })
-      workflowToolLogs.push(...initialDraftRes.toolLogs)
-      if (initialDraftRes.thinkingText) {
-        workflowThinkingParts.push(`【${writer.displayName}】${initialDraftRes.thinkingText}`)
+      const runProseReviewPass = async (rp: {
+        targetRelPath: string
+        initialDraft: string
+        baseDraftTask: SwarmTaskNode
+        r1Task?: SwarmTaskNode
+        r2Task?: SwarmTaskNode
+        unitLabel?: string
+      }): Promise<string> => {
+        let draftText = rp.initialDraft
+        const labelPrefix = rp.unitLabel ? `${rp.unitLabel}` : ''
+        const suffixTag = rp.unitLabel ? `（${rp.unitLabel}）` : ''
+
+        // 4. Reviewer 1 multi-round loop (single & advanced) — direct Author <-> Reviewer1 without Coordinator relay
+        if (reviewer1 && rp.r1Task) {
+          currentStage = 'review'
+          currentSubStage = 'review'
+          let currentReview1Task = rp.r1Task
+          for (let attempt = 0; attempt <= maxRevisions; attempt++) {
+            const r1Start = Date.now()
+            syncLiveStep(
+              currentReview1Task.id,
+              { status: 'in_progress', startedAt: r1Start },
+              currentReview1Task.title
+            )
+
+            const r1Res = await this.invokeReviewerWithDiskHandoff({
+              session,
+              reviewer: reviewer1,
+              reviewMode,
+              round: 1,
+              artifactStage: 'draft',
+              title,
+              mode,
+              subTemplate,
+              projectRoot,
+              primaryRelPaths: [rp.targetRelPath],
+              fallbackInlineText: draftText,
+              chapterDirective: chapterDeliveryDirective,
+              attempt: attempt + 1,
+              taskTitle: `${labelPrefix}一审第 ${attempt + 1} 轮`,
+              onStreamEvent: cfg.onStreamEvent
+            })
+            workflowToolLogs.push(...r1Res.toolLogs)
+            if (r1Res.thinkingText) workflowThinkingParts.push(`【${reviewer1.displayName}】${r1Res.thinkingText}`)
+
+            const parsed = parseReviewOutput(r1Res.fullText)
+            reviewLogs.push(`${labelPrefix}一审第${attempt + 1}轮：${parsed.verdict} — ${parsed.summary}`)
+
+            const r1End = Date.now()
+            if (parsed.verdict === 'PASS' || attempt === maxRevisions) {
+              syncLiveStep(currentReview1Task.id, {
+                status: 'completed',
+                finishedAt: r1End,
+                durationMs: r1End - r1Start,
+                detail: parsed.summary
+              })
+
+              const nextTarget = reviewer2 ?? coordinator
+              this.pushBoardMessage(session, {
+                fromId: reviewer1.id,
+                fromName: reviewer1.displayName,
+                fromRole: 'reviewer1',
+                fromAvatarId: reviewer1.avatarId,
+                toId: nextTarget.id,
+                toName: nextTarget.displayName,
+                toRole: nextTarget.role,
+                kind: parsed.verdict === 'PASS' ? 'review-pass' : 'review-revise',
+                round: attempt + 1,
+                modelLabel: `${reviewer1.selection.backendId}/${reviewer1.selection.model}`,
+                content:
+                  parsed.verdict === 'PASS'
+                    ? `${labelPrefix}一审通过（第 ${attempt + 1} 轮），@${nextTarget.displayName} 请接手：${parsed.summary}`
+                    : `${labelPrefix}已达最大返修轮次，转交 @${nextTarget.displayName}：${parsed.summary}`
+              })
+              break
+            }
+
+            // REVISE -> direct Author revision without Coordinator relay
+            rp.baseDraftTask.revisionCount += 1
+            if (rp.baseDraftTask !== draftTask) draftTask.revisionCount += 1
+            currentReview1Task.revisionCount += 1
+            syncLiveStep(currentReview1Task.id, {
+              status: 'revise',
+              finishedAt: r1End,
+              durationMs: r1End - r1Start,
+              detail: parsed.summary
+            })
+
+            this.pushBoardMessage(session, {
+              fromId: reviewer1.id,
+              fromName: reviewer1.displayName,
+              fromRole: 'reviewer1',
+              fromAvatarId: reviewer1.avatarId,
+              toId: writer.id,
+              toName: writer.displayName,
+              toRole: 'writer',
+              kind: 'review-revise',
+              round: attempt + 1,
+              modelLabel: `${reviewer1.selection.backendId}/${reviewer1.selection.model}`,
+              content: `@${writer.displayName} ${labelPrefix}一审打回返修（第 ${attempt + 1} 轮）：${parsed.summary}${
+                parsed.issues.length ? `\n问题清单：${parsed.issues.join('；')}` : ''
+              }`
+            })
+            pushCoordinatorReceipt(
+              `正文${suffixTag}一审需返修（第 ${attempt + 1} 轮：${parsed.summary}），已退回「${writer.displayName}」修订。`
+            )
+
+            const shortNote = parsed.summary ? `（${parsed.summary.slice(0, 18)}）` : ''
+            const reviseStepId = `task_rev1_${attempt + 1}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`
+            const nextRevStepId = `task_r1_round_${attempt + 2}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`
+            appendDynamicWorkflowNode({
+              id: reviseStepId,
+              title: `作者正在修改${suffixTag}第 ${rp.baseDraftTask.revisionCount} 版${shortNote}`,
+              description: parsed.summary,
+              ownerRole: 'writer',
+              ownerName: writer.displayName,
+              blockedBy: [currentReview1Task.id],
+              status: 'in_progress',
+              targetRelPath: rp.targetRelPath,
+              insertAfterId: currentReview1Task.id
+            })
+            const nextR1Task = appendDynamicWorkflowNode({
+              id: nextRevStepId,
+              title: `${labelPrefix}一审复审中（第 ${attempt + 2} 轮）`,
+              description: '复核作者修改后的逻辑与设定一致性',
+              ownerRole: 'reviewer1',
+              ownerName: reviewer1.displayName,
+              blockedBy: [reviseStepId],
+              status: 'pending',
+              targetRelPath: rp.targetRelPath,
+              insertAfterId: reviseStepId
+            })
+
+            const revStart = Date.now()
+            const reviseRes = await this.invokeMember({
+              session,
+              member: writer,
+              systemPrompt: writerSystem,
+              userPrompt: `一审编辑 @${reviewer1.displayName} 直接打回返修${suffixTag}，意见：${parsed.summary}\n具体问题：\n${parsed.issues.join('\n')}\n\n请修复全部问题并输出完整修订稿：\n${draftText}`,
+              taskTitle: `作者正在修改${suffixTag}（第 ${rp.baseDraftTask.revisionCount} 次）`,
+              onStreamEvent: cfg.onStreamEvent
+            })
+            workflowToolLogs.push(...reviseRes.toolLogs)
+
+            draftText =
+              stripAgentMarkupPreservingMarkdown(reviseRes.fullText).trim() || reviseRes.fullText
+            this.tools.novel_write_asset(
+              session.id,
+              projectRoot,
+              rp.targetRelPath,
+              draftText,
+              `${labelPrefix}一审返修第 ${rp.baseDraftTask.revisionCount} 版`,
+              writer.role
+            )
+            changedFiles.add(rp.targetRelPath)
+            syncScaffoldAtStage('draft', { draftText, draftRelPath: rp.targetRelPath })
+            const revEnd = Date.now()
+            syncLiveStep(reviseStepId, {
+              status: 'completed',
+              title: `作者完成${suffixTag}第 ${rp.baseDraftTask.revisionCount} 版修改`,
+              finishedAt: revEnd,
+              durationMs: revEnd - revStart
+            })
+
+            this.pushBoardMessage(session, {
+              fromId: writer.id,
+              fromName: writer.displayName,
+              fromRole: 'writer',
+              fromAvatarId: writer.avatarId,
+              toId: reviewer1.id,
+              toName: reviewer1.displayName,
+              toRole: 'reviewer1',
+              kind: 'draft',
+              round: attempt + 2,
+              modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
+              content: `已完成${suffixTag}第 ${rp.baseDraftTask.revisionCount} 次返修并更新磁盘 \`${rp.targetRelPath}\`，@${reviewer1.displayName} 请复审。`
+            })
+            currentReview1Task = nextR1Task
+          }
+        }
+
+        // 5. Reviewer 2 loop (advanced mode only) — reads disk .md first & talks directly with @writer
+        if (reviewer2 && rp.r2Task) {
+          currentStage = 'review'
+          currentSubStage = 'review'
+          let currentReview2Task = rp.r2Task
+          for (let attempt = 0; attempt <= maxRevisions; attempt++) {
+            const r2Start = Date.now()
+            syncLiveStep(
+              currentReview2Task.id,
+              { status: 'in_progress', startedAt: r2Start },
+              currentReview2Task.title
+            )
+
+            const r2Res = await this.invokeReviewerWithDiskHandoff({
+              session,
+              reviewer: reviewer2,
+              reviewMode,
+              round: 2,
+              artifactStage: 'draft',
+              title,
+              mode,
+              subTemplate,
+              projectRoot,
+              primaryRelPaths: [rp.targetRelPath],
+              fallbackInlineText: draftText,
+              chapterDirective: chapterDeliveryDirective,
+              attempt: attempt + 1,
+              taskTitle: `${labelPrefix}二审第 ${attempt + 1} 轮`,
+              onStreamEvent: cfg.onStreamEvent
+            })
+            workflowToolLogs.push(...r2Res.toolLogs)
+            if (r2Res.thinkingText) workflowThinkingParts.push(`【${reviewer2.displayName}】${r2Res.thinkingText}`)
+
+            const parsed2 = parseReviewOutput(r2Res.fullText)
+            reviewLogs.push(`${labelPrefix}二审第${attempt + 1}轮：${parsed2.verdict} — ${parsed2.summary}`)
+
+            const r2End = Date.now()
+            if (parsed2.verdict === 'PASS' || attempt === maxRevisions) {
+              syncLiveStep(currentReview2Task.id, {
+                status: 'completed',
+                finishedAt: r2End,
+                durationMs: r2End - r2Start,
+                detail: parsed2.summary
+              })
+              this.pushBoardMessage(session, {
+                fromId: reviewer2.id,
+                fromName: reviewer2.displayName,
+                fromRole: 'reviewer2',
+                fromAvatarId: reviewer2.avatarId,
+                toId: coordinator.id,
+                toName: coordinator.displayName,
+                toRole: 'coordinator',
+                kind: parsed2.verdict === 'PASS' ? 'review-pass' : 'review-revise',
+                round: attempt + 1,
+                modelLabel: `${reviewer2.selection.backendId}/${reviewer2.selection.model}`,
+                content:
+                  parsed2.verdict === 'PASS'
+                    ? `${labelPrefix}二审终审通过：${parsed2.summary}`
+                    : `${labelPrefix}二审完成（已达上限轮次）：${parsed2.summary}`
+              })
+              break
+            }
+
+            rp.baseDraftTask.revisionCount += 1
+            if (rp.baseDraftTask !== draftTask) draftTask.revisionCount += 1
+            currentReview2Task.revisionCount += 1
+            syncLiveStep(currentReview2Task.id, {
+              status: 'revise',
+              finishedAt: r2End,
+              durationMs: r2End - r2Start,
+              detail: parsed2.summary
+            })
+
+            this.pushBoardMessage(session, {
+              fromId: reviewer2.id,
+              fromName: reviewer2.displayName,
+              fromRole: 'reviewer2',
+              fromAvatarId: reviewer2.avatarId,
+              toId: writer.id,
+              toName: writer.displayName,
+              toRole: 'writer',
+              kind: 'review-revise',
+              round: attempt + 1,
+              modelLabel: `${reviewer2.selection.backendId}/${reviewer2.selection.model}`,
+              content: `@${writer.displayName} ${labelPrefix}二审打回精修（第 ${attempt + 1} 轮）：${parsed2.summary}`
+            })
+            pushCoordinatorReceipt(
+              `正文${suffixTag}终审需精修（第 ${attempt + 1} 轮：${parsed2.summary}），已退回「${writer.displayName}」修订。`
+            )
+
+            const shortNote2 = parsed2.summary ? `（${parsed2.summary.slice(0, 18)}）` : ''
+            const revise2StepId = `task_rev2_${attempt + 1}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`
+            const nextRev2StepId = `task_r2_round_${attempt + 2}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`
+            appendDynamicWorkflowNode({
+              id: revise2StepId,
+              title: `作者正在精修${suffixTag}文风（第 ${rp.baseDraftTask.revisionCount} 版）${shortNote2}`,
+              description: parsed2.summary,
+              ownerRole: 'writer',
+              ownerName: writer.displayName,
+              blockedBy: [currentReview2Task.id],
+              status: 'in_progress',
+              targetRelPath: rp.targetRelPath,
+              insertAfterId: currentReview2Task.id
+            })
+            const nextR2Task = appendDynamicWorkflowNode({
+              id: nextRev2StepId,
+              title: `${labelPrefix}二审复审中（第 ${attempt + 2} 轮）`,
+              description: '复核文风声口与读者体感',
+              ownerRole: 'reviewer2',
+              ownerName: reviewer2.displayName,
+              blockedBy: [revise2StepId],
+              status: 'pending',
+              targetRelPath: rp.targetRelPath,
+              insertAfterId: revise2StepId
+            })
+
+            const rev2Start = Date.now()
+            const revise2Res = await this.invokeMember({
+              session,
+              member: writer,
+              systemPrompt: writerSystem,
+              userPrompt: `二审主编 @${reviewer2.displayName} 要求${suffixTag}文风与节奏精修：${parsed2.summary}\n建议：\n${parsed2.issues.join('\n')}\n\n请保持一审硬逻辑并输出完整精修稿：\n${draftText}`,
+              taskTitle: `作者正在精修${suffixTag}（第 ${rp.baseDraftTask.revisionCount} 次）`,
+              onStreamEvent: cfg.onStreamEvent
+            })
+            workflowToolLogs.push(...revise2Res.toolLogs)
+
+            draftText =
+              stripAgentMarkupPreservingMarkdown(revise2Res.fullText).trim() || revise2Res.fullText
+            this.tools.novel_write_asset(
+              session.id,
+              projectRoot,
+              rp.targetRelPath,
+              draftText,
+              `${labelPrefix}二审精修第 ${rp.baseDraftTask.revisionCount} 版`,
+              writer.role
+            )
+            changedFiles.add(rp.targetRelPath)
+            syncScaffoldAtStage('draft', { draftText, draftRelPath: rp.targetRelPath })
+            const rev2End = Date.now()
+            syncLiveStep(revise2StepId, {
+              status: 'completed',
+              title: `作者完成${suffixTag}第 ${rp.baseDraftTask.revisionCount} 版精修`,
+              finishedAt: rev2End,
+              durationMs: rev2End - rev2Start
+            })
+
+            this.pushBoardMessage(session, {
+              fromId: writer.id,
+              fromName: writer.displayName,
+              fromRole: 'writer',
+              fromAvatarId: writer.avatarId,
+              toId: reviewer2.id,
+              toName: reviewer2.displayName,
+              toRole: 'reviewer2',
+              kind: 'draft',
+              round: attempt + 2,
+              modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
+              content: `已完成${suffixTag}二审精修并更新磁盘 \`${rp.targetRelPath}\`，@${reviewer2.displayName} 请复审。`
+            })
+            currentReview2Task = nextR2Task
+          }
+        }
+
+        return draftText
       }
-      await resolvePeerConsultations(writer, initialDraftRes.fullText)
 
-      currentDraft =
-        stripAgentMarkupPreservingMarkdown(initialDraftRes.fullText).trim() ||
-        initialDraftRes.fullText
-      this.tools.novel_write_asset(
-        session.id,
-        projectRoot,
-        draftRelPath,
-        currentDraft,
-        '首稿写入',
-        writer.role
-      )
-      changedFiles.add(draftRelPath)
-      syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
-      const draftEnd = Date.now()
-      syncLiveStep(draftTask.id, {
-        status: 'completed',
-        finishedAt: draftEnd,
-        durationMs: draftEnd - draftStart
-      })
+      const resolvePerChapterBatchCount = (): number => {
+        if (proseReviewTiming !== 'per-chapter' || !runWriter) return 1
+        if (session.creationParams.deliveryBatchMode === 'custom-chapters') {
+          return Math.max(1, Math.min(20, Math.round(session.creationParams.deliveryChapterCount || 1)))
+        }
+        if (session.creationParams.chapterAllocationMode === 'by-chapter-count') {
+          return Math.max(1, Math.min(20, Math.round(session.creationParams.plannedChapterCount || 1)))
+        }
+        return 1
+      }
+      const perChapterBatchCount = resolvePerChapterBatchCount()
 
-      this.pushBoardMessage(session, {
-        fromId: writer.id,
-        fromName: writer.displayName,
-        fromRole: 'writer',
-        fromAvatarId: writer.avatarId,
-        toId: reviewer1 ? reviewer1.id : coordinator.id,
-        toName: reviewer1 ? reviewer1.displayName : coordinator.displayName,
-        toRole: reviewer1 ? 'reviewer1' : 'coordinator',
-        kind: 'draft',
-        round: 1,
-        modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
-        content: reviewer1
-          ? `已完成正文并写入磁盘文件 \`${draftRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），@${reviewer1.displayName} 请优先读取磁盘 .md 文件执行审查。`
-          : `已完成正文并写入磁盘文件 \`${draftRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），已按自审规范定稿。`
-      })
-      if (reviewer1) {
-        pushCoordinatorReceipt(`已完成正文撰写（已落盘 \`${draftRelPath}\`），正在提交审查。`)
+      if (proseReviewTiming === 'per-chapter' && runWriter && perChapterBatchCount >= 2) {
+        const unitWord = mode === 'drama-script' ? '集' : '章'
+        let prevChapterSnippet = ''
+        for (let ch = 1; ch <= perChapterBatchCount; ch++) {
+          const unitLabel = `第 ${ch} ${unitWord}`
+          const chRelPath = resolveChapterRelPath(mode, ch, draftRelPath)
+          const chDraftTask: SwarmTaskNode =
+            ch === 1
+              ? draftTask
+              : appendDynamicWorkflowNode({
+                  id: `task_draft_ch${ch}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                  title: `作者撰写${unitLabel}`,
+                  description: `逐${unitWord}写作与审查：${unitLabel}`,
+                  ownerRole: 'writer',
+                  ownerName: writer.displayName,
+                  blockedBy: [],
+                  status: 'pending',
+                  targetRelPath: chRelPath
+                })
+          const chR1Task: SwarmTaskNode | undefined =
+            ch === 1
+              ? review1Task
+              : reviewer1
+                ? appendDynamicWorkflowNode({
+                    id: `task_r1_ch${ch}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                    title: `${unitLabel}${reviewMode === 'advanced' ? '一审审查中' : '审查中'}`,
+                    description: `检查${unitLabel}逻辑一致性、节奏与规范`,
+                    ownerRole: 'reviewer1',
+                    ownerName: reviewer1.displayName,
+                    blockedBy: [chDraftTask.id],
+                    status: 'pending',
+                    targetRelPath: chRelPath,
+                    insertAfterId: chDraftTask.id
+                  })
+                : undefined
+          const chR2Task: SwarmTaskNode | undefined =
+            ch === 1
+              ? review2Task
+              : reviewer2
+                ? appendDynamicWorkflowNode({
+                    id: `task_r2_ch${ch}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                    title: `${unitLabel}终审文风与节奏`,
+                    description: `精修${unitLabel}文风声口与呼吸感`,
+                    ownerRole: 'reviewer2',
+                    ownerName: reviewer2.displayName,
+                    blockedBy: [chR1Task?.id ?? chDraftTask.id],
+                    status: 'pending',
+                    targetRelPath: chRelPath,
+                    insertAfterId: chR1Task?.id ?? chDraftTask.id
+                  })
+                : undefined
+
+          currentStage = 'draft'
+          currentSubStage = 'draft'
+          const chStart = Date.now()
+          syncLiveStep(chDraftTask.id, { status: 'in_progress', startedAt: chStart }, `作者撰写${unitLabel}`)
+          const chPrompt =
+            ch === 1
+              ? `请根据以下企划与磁盘规划，先专注撰写《${title}》${unitLabel}（共 ${perChapterBatchCount} ${unitWord}，采用每${unitWord}写完检查一次策略，本轮仅输出${unitLabel}完整正文）：\n${distilledBrief || executePrompt}${architectContext}`
+              : `上一${unitWord}已完成落盘与检查，请紧接前文继续撰写《${title}》${unitLabel}（共 ${perChapterBatchCount} ${unitWord}，本轮仅输出${unitLabel}完整正文）。\n【上一${unitWord}末尾衔接参考】\n${prevChapterSnippet}`
+          const chRes = await this.invokeMember({
+            session,
+            member: writer,
+            systemPrompt: writerSystem,
+            userPrompt: chPrompt,
+            taskTitle: `作者撰写${unitLabel}`,
+            onStreamEvent: cfg.onStreamEvent
+          })
+          workflowToolLogs.push(...chRes.toolLogs)
+          if (chRes.thinkingText) {
+            workflowThinkingParts.push(`【${writer.displayName}·${unitLabel}】${chRes.thinkingText}`)
+          }
+          await resolvePeerConsultations(writer, chRes.fullText)
+
+          currentDraft =
+            stripAgentMarkupPreservingMarkdown(chRes.fullText).trim() || chRes.fullText
+          this.tools.novel_write_asset(
+            session.id,
+            projectRoot,
+            chRelPath,
+            currentDraft,
+            `${unitLabel}初稿写入`,
+            writer.role
+          )
+          changedFiles.add(chRelPath)
+          syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath: chRelPath })
+          const chEnd = Date.now()
+          syncLiveStep(chDraftTask.id, {
+            status: 'completed',
+            finishedAt: chEnd,
+            durationMs: chEnd - chStart
+          })
+
+          this.pushBoardMessage(session, {
+            fromId: writer.id,
+            fromName: writer.displayName,
+            fromRole: 'writer',
+            fromAvatarId: writer.avatarId,
+            toId: reviewer1 ? reviewer1.id : coordinator.id,
+            toName: reviewer1 ? reviewer1.displayName : coordinator.displayName,
+            toRole: reviewer1 ? 'reviewer1' : 'coordinator',
+            kind: 'draft',
+            round: ch,
+            modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
+            content: reviewer1
+              ? `已完成${unitLabel}并写入磁盘文件 \`${chRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），@${reviewer1.displayName} 请优先读取磁盘 .md 文件执行单${unitWord}检查。`
+              : `已完成${unitLabel}并写入磁盘文件 \`${chRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），已按自审规范定稿。`
+          })
+          if (reviewer1) {
+            pushCoordinatorReceipt(`已完成${unitLabel}撰写（已落盘 \`${chRelPath}\`），正在执行单${unitWord}检查。`)
+            currentDraft = await runProseReviewPass({
+              targetRelPath: chRelPath,
+              initialDraft: currentDraft,
+              baseDraftTask: chDraftTask,
+              r1Task: chR1Task,
+              r2Task: chR2Task,
+              unitLabel
+            })
+          }
+          prevChapterSnippet = currentDraft.slice(-800)
+        }
       } else {
-        pushCoordinatorReceipt(`已完成正文撰写与自审（已落盘 \`${draftRelPath}\`），正在汇总交付成果。`)
-      }
-    }
+        if (runWriter) {
+          currentStage = 'draft'
+          currentSubStage = 'draft'
+          // 3. Writer full-work / batch draft (no forced per-chapter review stop)
+          const draftStart = Date.now()
+          syncLiveStep(draftTask.id, { status: 'in_progress', startedAt: draftStart }, draftTask.title)
+          const initialDraftRes = await this.invokeMember({
+            session,
+            member: writer,
+            systemPrompt: writerSystem,
+            userPrompt: `请根据以下企划与磁盘规划撰写《${title}》正文稿件：\n${distilledBrief || executePrompt}${architectContext}`,
+            taskTitle: draftTask.title,
+            onStreamEvent: cfg.onStreamEvent
+          })
+          workflowToolLogs.push(...initialDraftRes.toolLogs)
+          if (initialDraftRes.thinkingText) {
+            workflowThinkingParts.push(`【${writer.displayName}】${initialDraftRes.thinkingText}`)
+          }
+          await resolvePeerConsultations(writer, initialDraftRes.fullText)
 
-    // 4. Reviewer 1 multi-round loop (single & advanced) — direct Author <-> Reviewer1 without Coordinator relay
-    if (reviewer1 && review1Task) {
-      currentStage = 'review'
-      currentSubStage = 'review'
-      let currentReview1Task = review1Task
-      for (let attempt = 0; attempt <= maxRevisions; attempt++) {
-        const r1Start = Date.now()
-        syncLiveStep(
-          currentReview1Task.id,
-          { status: 'in_progress', startedAt: r1Start },
-          currentReview1Task.title
-        )
-
-        const r1Res = await this.invokeReviewerWithDiskHandoff({
-          session,
-          reviewer: reviewer1,
-          reviewMode,
-          round: 1,
-          artifactStage: 'draft',
-          title,
-          mode,
-          subTemplate,
-          projectRoot,
-          primaryRelPaths: [draftRelPath],
-          fallbackInlineText: currentDraft,
-          chapterDirective: chapterDeliveryDirective,
-          attempt: attempt + 1,
-          taskTitle: `一审第 ${attempt + 1} 轮`,
-          onStreamEvent: cfg.onStreamEvent
-        })
-        workflowToolLogs.push(...r1Res.toolLogs)
-        if (r1Res.thinkingText) workflowThinkingParts.push(`【${reviewer1.displayName}】${r1Res.thinkingText}`)
-
-        const parsed = parseReviewOutput(r1Res.fullText)
-        reviewLogs.push(`一审第${attempt + 1}轮：${parsed.verdict} — ${parsed.summary}`)
-
-        const r1End = Date.now()
-        if (parsed.verdict === 'PASS' || attempt === maxRevisions) {
-          syncLiveStep(currentReview1Task.id, {
+          currentDraft =
+            stripAgentMarkupPreservingMarkdown(initialDraftRes.fullText).trim() ||
+            initialDraftRes.fullText
+          this.tools.novel_write_asset(
+            session.id,
+            projectRoot,
+            draftRelPath,
+            currentDraft,
+            '首稿写入',
+            writer.role
+          )
+          changedFiles.add(draftRelPath)
+          syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
+          const draftEnd = Date.now()
+          syncLiveStep(draftTask.id, {
             status: 'completed',
-            finishedAt: r1End,
-            durationMs: r1End - r1Start,
-            detail: parsed.summary
+            finishedAt: draftEnd,
+            durationMs: draftEnd - draftStart
           })
 
-          const nextTarget = reviewer2 ?? coordinator
           this.pushBoardMessage(session, {
-            fromId: reviewer1.id,
-            fromName: reviewer1.displayName,
-            fromRole: 'reviewer1',
-            fromAvatarId: reviewer1.avatarId,
-            toId: nextTarget.id,
-            toName: nextTarget.displayName,
-            toRole: nextTarget.role,
-            kind: parsed.verdict === 'PASS' ? 'review-pass' : 'review-revise',
-            round: attempt + 1,
-            modelLabel: `${reviewer1.selection.backendId}/${reviewer1.selection.model}`,
-            content:
-              parsed.verdict === 'PASS'
-                ? `一审通过（第 ${attempt + 1} 轮），@${nextTarget.displayName} 请接手：${parsed.summary}`
-                : `已达最大返修轮次，转交 @${nextTarget.displayName}：${parsed.summary}`
+            fromId: writer.id,
+            fromName: writer.displayName,
+            fromRole: 'writer',
+            fromAvatarId: writer.avatarId,
+            toId: reviewer1 ? reviewer1.id : coordinator.id,
+            toName: reviewer1 ? reviewer1.displayName : coordinator.displayName,
+            toRole: reviewer1 ? 'reviewer1' : 'coordinator',
+            kind: 'draft',
+            round: 1,
+            modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
+            content: reviewer1
+              ? `已完成正文并写入磁盘文件 \`${draftRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），@${reviewer1.displayName} 请优先读取磁盘 .md 文件执行统一审查。`
+              : `已完成正文并写入磁盘文件 \`${draftRelPath}\`（${currentDraft.replace(/\s+/g, '').length} 字），已按自审规范定稿。`
           })
-          break
+          if (reviewer1) {
+            pushCoordinatorReceipt(`已完成正文撰写（已落盘 \`${draftRelPath}\`），正在提交统一审查。`)
+          } else {
+            pushCoordinatorReceipt(`已完成正文撰写与自审（已落盘 \`${draftRelPath}\`），正在汇总交付成果。`)
+          }
         }
 
-        // REVISE -> direct Author revision without Coordinator relay
-        draftTask.revisionCount += 1
-        currentReview1Task.revisionCount += 1
-        syncLiveStep(currentReview1Task.id, {
-          status: 'revise',
-          finishedAt: r1End,
-          durationMs: r1End - r1Start,
-          detail: parsed.summary
+        currentDraft = await runProseReviewPass({
+          targetRelPath: draftRelPath,
+          initialDraft: currentDraft,
+          baseDraftTask: draftTask,
+          r1Task: review1Task,
+          r2Task: review2Task
         })
-
-        this.pushBoardMessage(session, {
-          fromId: reviewer1.id,
-          fromName: reviewer1.displayName,
-          fromRole: 'reviewer1',
-          fromAvatarId: reviewer1.avatarId,
-          toId: writer.id,
-          toName: writer.displayName,
-          toRole: 'writer',
-          kind: 'review-revise',
-          round: attempt + 1,
-          modelLabel: `${reviewer1.selection.backendId}/${reviewer1.selection.model}`,
-          content: `@${writer.displayName} 一审打回返修（第 ${attempt + 1} 轮）：${parsed.summary}${
-            parsed.issues.length ? `\n问题清单：${parsed.issues.join('；')}` : ''
-          }`
-        })
-        pushCoordinatorReceipt(
-          `正文一审需返修（第 ${attempt + 1} 轮：${parsed.summary}），已退回「${writer.displayName}」修订。`
-        )
-
-        const shortNote = parsed.summary ? `（${parsed.summary.slice(0, 18)}）` : ''
-        const reviseStepId = `task_rev1_${attempt + 1}_${Date.now()}`
-        const nextRevStepId = `task_r1_round_${attempt + 2}_${Date.now()}`
-        appendDynamicWorkflowNode({
-          id: reviseStepId,
-          title: `作者正在修改第 ${draftTask.revisionCount} 版${shortNote}`,
-          description: parsed.summary,
-          ownerRole: 'writer',
-          ownerName: writer.displayName,
-          blockedBy: [currentReview1Task.id],
-          status: 'in_progress',
-          insertAfterId: currentReview1Task.id
-        })
-        const nextR1Task = appendDynamicWorkflowNode({
-          id: nextRevStepId,
-          title: `一审复审中（第 ${attempt + 2} 轮）`,
-          description: '复核作者修改后的逻辑与设定一致性',
-          ownerRole: 'reviewer1',
-          ownerName: reviewer1.displayName,
-          blockedBy: [reviseStepId],
-          status: 'pending',
-          insertAfterId: reviseStepId
-        })
-
-        const revStart = Date.now()
-        const reviseRes = await this.invokeMember({
-          session,
-          member: writer,
-          systemPrompt: writerSystem,
-          userPrompt: `一审编辑 @${reviewer1.displayName} 直接打回返修，意见：${parsed.summary}\n具体问题：\n${parsed.issues.join('\n')}\n\n请修复全部问题并输出完整修订稿：\n${currentDraft}`,
-          taskTitle: `作者正在修改（第 ${draftTask.revisionCount} 次）`,
-          onStreamEvent: cfg.onStreamEvent
-        })
-        workflowToolLogs.push(...reviseRes.toolLogs)
-
-        currentDraft =
-          stripAgentMarkupPreservingMarkdown(reviseRes.fullText).trim() || reviseRes.fullText
-        this.tools.novel_write_asset(
-          session.id,
-          projectRoot,
-          draftRelPath,
-          currentDraft,
-          `一审返修第 ${draftTask.revisionCount} 版`,
-          writer.role
-        )
-        changedFiles.add(draftRelPath)
-        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
-        const revEnd = Date.now()
-        syncLiveStep(reviseStepId, {
-          status: 'completed',
-          title: `作者完成第 ${draftTask.revisionCount} 版修改`,
-          finishedAt: revEnd,
-          durationMs: revEnd - revStart
-        })
-
-        this.pushBoardMessage(session, {
-          fromId: writer.id,
-          fromName: writer.displayName,
-          fromRole: 'writer',
-          fromAvatarId: writer.avatarId,
-          toId: reviewer1.id,
-          toName: reviewer1.displayName,
-          toRole: 'reviewer1',
-          kind: 'draft',
-          round: attempt + 2,
-          modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
-          content: `已完成第 ${draftTask.revisionCount} 次返修并更新磁盘 \`${draftRelPath}\`，@${reviewer1.displayName} 请复审。`
-        })
-        currentReview1Task = nextR1Task
       }
-    }
-
-    // 5. Reviewer 2 loop (advanced mode only) — reads disk .md first & talks directly with @writer
-    if (reviewer2 && review2Task) {
-      currentStage = 'review'
-      currentSubStage = 'review'
-      let currentReview2Task = review2Task
-      for (let attempt = 0; attempt <= maxRevisions; attempt++) {
-        const r2Start = Date.now()
-        syncLiveStep(
-          currentReview2Task.id,
-          { status: 'in_progress', startedAt: r2Start },
-          currentReview2Task.title
-        )
-
-        const r2Res = await this.invokeReviewerWithDiskHandoff({
-          session,
-          reviewer: reviewer2,
-          reviewMode,
-          round: 2,
-          artifactStage: 'draft',
-          title,
-          mode,
-          subTemplate,
-          projectRoot,
-          primaryRelPaths: [draftRelPath],
-          fallbackInlineText: currentDraft,
-          chapterDirective: chapterDeliveryDirective,
-          attempt: attempt + 1,
-          taskTitle: `二审第 ${attempt + 1} 轮`,
-          onStreamEvent: cfg.onStreamEvent
-        })
-        workflowToolLogs.push(...r2Res.toolLogs)
-        if (r2Res.thinkingText) workflowThinkingParts.push(`【${reviewer2.displayName}】${r2Res.thinkingText}`)
-
-        const parsed2 = parseReviewOutput(r2Res.fullText)
-        reviewLogs.push(`二审第${attempt + 1}轮：${parsed2.verdict} — ${parsed2.summary}`)
-
-        const r2End = Date.now()
-        if (parsed2.verdict === 'PASS' || attempt === maxRevisions) {
-          syncLiveStep(currentReview2Task.id, {
-            status: 'completed',
-            finishedAt: r2End,
-            durationMs: r2End - r2Start,
-            detail: parsed2.summary
-          })
-          this.pushBoardMessage(session, {
-            fromId: reviewer2.id,
-            fromName: reviewer2.displayName,
-            fromRole: 'reviewer2',
-            fromAvatarId: reviewer2.avatarId,
-            toId: coordinator.id,
-            toName: coordinator.displayName,
-            toRole: 'coordinator',
-            kind: parsed2.verdict === 'PASS' ? 'review-pass' : 'review-revise',
-            round: attempt + 1,
-            modelLabel: `${reviewer2.selection.backendId}/${reviewer2.selection.model}`,
-            content:
-              parsed2.verdict === 'PASS'
-                ? `二审终审通过：${parsed2.summary}`
-                : `二审完成（已达上限轮次）：${parsed2.summary}`
-          })
-          break
-        }
-
-        draftTask.revisionCount += 1
-        currentReview2Task.revisionCount += 1
-        syncLiveStep(currentReview2Task.id, {
-          status: 'revise',
-          finishedAt: r2End,
-          durationMs: r2End - r2Start,
-          detail: parsed2.summary
-        })
-
-        this.pushBoardMessage(session, {
-          fromId: reviewer2.id,
-          fromName: reviewer2.displayName,
-          fromRole: 'reviewer2',
-          fromAvatarId: reviewer2.avatarId,
-          toId: writer.id,
-          toName: writer.displayName,
-          toRole: 'writer',
-          kind: 'review-revise',
-          round: attempt + 1,
-          modelLabel: `${reviewer2.selection.backendId}/${reviewer2.selection.model}`,
-          content: `@${writer.displayName} 二审打回精修（第 ${attempt + 1} 轮）：${parsed2.summary}`
-        })
-        pushCoordinatorReceipt(
-          `正文终审需精修（第 ${attempt + 1} 轮：${parsed2.summary}），已退回「${writer.displayName}」修订。`
-        )
-
-        const shortNote2 = parsed2.summary ? `（${parsed2.summary.slice(0, 18)}）` : ''
-        const revise2StepId = `task_rev2_${attempt + 1}_${Date.now()}`
-        const nextRev2StepId = `task_r2_round_${attempt + 2}_${Date.now()}`
-        appendDynamicWorkflowNode({
-          id: revise2StepId,
-          title: `作者正在精修文风（第 ${draftTask.revisionCount} 版）${shortNote2}`,
-          description: parsed2.summary,
-          ownerRole: 'writer',
-          ownerName: writer.displayName,
-          blockedBy: [currentReview2Task.id],
-          status: 'in_progress',
-          insertAfterId: currentReview2Task.id
-        })
-        const nextR2Task = appendDynamicWorkflowNode({
-          id: nextRev2StepId,
-          title: `二审复审中（第 ${attempt + 2} 轮）`,
-          description: '复核文风声口与读者体感',
-          ownerRole: 'reviewer2',
-          ownerName: reviewer2.displayName,
-          blockedBy: [revise2StepId],
-          status: 'pending',
-          insertAfterId: revise2StepId
-        })
-
-        const rev2Start = Date.now()
-        const revise2Res = await this.invokeMember({
-          session,
-          member: writer,
-          systemPrompt: writerSystem,
-          userPrompt: `二审主编 @${reviewer2.displayName} 要求文风与节奏精修：${parsed2.summary}\n建议：\n${parsed2.issues.join('\n')}\n\n请保持一审硬逻辑并输出完整精修稿：\n${currentDraft}`,
-          taskTitle: `作者正在精修（第 ${draftTask.revisionCount} 次）`,
-          onStreamEvent: cfg.onStreamEvent
-        })
-        workflowToolLogs.push(...revise2Res.toolLogs)
-
-        currentDraft =
-          stripAgentMarkupPreservingMarkdown(revise2Res.fullText).trim() || revise2Res.fullText
-        this.tools.novel_write_asset(
-          session.id,
-          projectRoot,
-          draftRelPath,
-          currentDraft,
-          `二审精修第 ${draftTask.revisionCount} 版`,
-          writer.role
-        )
-        changedFiles.add(draftRelPath)
-        syncScaffoldAtStage('draft', { draftText: currentDraft, draftRelPath })
-        const rev2End = Date.now()
-        syncLiveStep(revise2StepId, {
-          status: 'completed',
-          title: `作者完成第 ${draftTask.revisionCount} 版精修`,
-          finishedAt: rev2End,
-          durationMs: rev2End - rev2Start
-        })
-
-        this.pushBoardMessage(session, {
-          fromId: writer.id,
-          fromName: writer.displayName,
-          fromRole: 'writer',
-          fromAvatarId: writer.avatarId,
-          toId: reviewer2.id,
-          toName: reviewer2.displayName,
-          toRole: 'reviewer2',
-          kind: 'draft',
-          round: attempt + 2,
-          modelLabel: `${writer.selection.backendId}/${writer.selection.model}`,
-          content: `已完成二审精修并更新磁盘 \`${draftRelPath}\`，@${reviewer2.displayName} 请复审。`
-        })
-        currentReview2Task = nextR2Task
-      }
-    }
 
     // 6. Coordinator final delivery
     if (reviewer1) {
@@ -5571,6 +6057,8 @@ export class InsGroupEngine {
             mode,
             subTemplate,
             reviewMode,
+            worldOutlineReviewPolicy,
+            proseReviewTiming,
             projectRoot,
             entryRelPath,
             executePrompt,
@@ -5750,6 +6238,8 @@ export class InsGroupEngine {
           mode,
           subTemplate,
           reviewMode,
+          worldOutlineReviewPolicy,
+          proseReviewTiming,
           projectRoot,
           entryRelPath,
           executePrompt,
@@ -6055,6 +6545,13 @@ export class InsGroupEngine {
     }
 
     const prevLabel = `${member.selection.backendId}/${member.selection.model}`
+    if (
+      member.selection.backendId !== selection.backendId ||
+      member.selection.model !== selection.model
+    ) {
+      member.sessionId = undefined
+      member.systemPromptHash = undefined
+    }
     member.selection = { ...selection }
     if (member.state === 'error') {
       member.state = 'waiting'

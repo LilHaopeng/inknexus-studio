@@ -21,7 +21,19 @@ import {
   Workflow
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { AnnotationThread, ChatMessage, PermissionMode, ReviewHistoryEntry, ReviewMode } from '@shared/types'
+import type {
+  AnnotationThread,
+  ChatMessage,
+  PermissionMode,
+  ProseReviewTiming,
+  ReviewHistoryEntry,
+  ReviewMode,
+  WorldOutlineReviewPolicy
+} from '@shared/types'
+import {
+  PROSE_REVIEW_TIMING_OPTIONS,
+  WORLD_OUTLINE_REVIEW_POLICY_OPTIONS
+} from '@shared/creation-spec'
 import { stripAgentMarkupForDisplay } from '@shared/agent-markup-filter'
 import { useStudioStore } from '../../store/useStudioStore'
 import { AgentSelectorBar } from '../ui/AgentSelectorBar'
@@ -83,6 +95,10 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setAgentSelection,
     reviewMode,
     setReviewMode,
+    worldOutlineReviewPolicy,
+    setWorldOutlineReviewPolicy,
+    proseReviewTiming,
+    setProseReviewTiming,
     config,
     setConfig,
     annotations,
@@ -110,6 +126,22 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     const next: PermissionMode = config?.permissionMode === 'auto-write' ? 'diff-review' : 'auto-write'
     const updated = await window.inknexus.config.save({ permissionMode: next })
     setConfig(updated)
+  }
+
+  const handleChangeWoReviewPolicy = (policy: WorldOutlineReviewPolicy) => {
+    setWorldOutlineReviewPolicy(policy)
+    void window.inknexus.config
+      .save({ defaultWorldOutlineReviewPolicy: policy })
+      .then((updated) => setConfig(updated))
+      .catch(() => {})
+  }
+
+  const handleChangeProseTiming = (timing: ProseReviewTiming) => {
+    setProseReviewTiming(timing)
+    void window.inknexus.config
+      .save({ defaultProseReviewTiming: timing })
+      .then((updated) => setConfig(updated))
+      .catch(() => {})
   }
 
   const handleResolveAnn = async (annId: string, resolved: boolean) => {
@@ -672,6 +704,48 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   <span>高级审查：该模式下会消耗大量token额度</span>
                 </div>
               )}
+              <div className="space-y-1.5 border-t border-border/60 pt-2">
+                <div className="space-y-1">
+                  <div className="text-[0.75rem] font-medium text-text-secondary">大纲 / 世界观审查</div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {WORLD_OUTLINE_REVIEW_POLICY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.hint}
+                        onClick={() => handleChangeWoReviewPolicy(opt.id)}
+                        className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                          worldOutlineReviewPolicy === opt.id
+                            ? 'border-accent bg-accent text-on-accent'
+                            : 'border-border bg-surface text-text-primary hover:border-accent/40'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[0.75rem] font-medium text-text-secondary">正文审查时机</div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {PROSE_REVIEW_TIMING_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.hint}
+                        onClick={() => handleChangeProseTiming(opt.id)}
+                        className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                          proseReviewTiming === opt.id
+                            ? 'border-accent bg-accent text-on-accent'
+                            : 'border-border bg-surface text-text-primary hover:border-accent/40'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div className="flex items-center justify-between">

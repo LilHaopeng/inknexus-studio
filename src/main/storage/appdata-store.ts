@@ -91,6 +91,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   defaultModel: '',
   defaultReasoning: 'high',
   defaultReviewMode: 'single',
+  defaultWorldOutlineReviewPolicy: 'follow',
+  defaultProseReviewTiming: 'after-complete',
   maxSwarmConcurrency: 3,
   fontFamily: 'serif',
   fontSize: 18,

@@ -278,7 +278,24 @@ export class StudioRuntime {
           return null
         }
       },
-      runAgent: async ({ sessionId, member, selection, systemPrompt, userPrompt, imageAttachments, pureDialogue, readOnlyTools, webSearchEnabled, projectRoot, signal, onEvent }) => {
+      runAgent: async ({
+        sessionId,
+        cliSessionId,
+        resumeNativeSession,
+        historyMessages,
+        deltaUserPrompt,
+        member,
+        selection,
+        systemPrompt,
+        userPrompt,
+        imageAttachments,
+        pureDialogue,
+        readOnlyTools,
+        webSearchEnabled,
+        projectRoot,
+        signal,
+        onEvent
+      }) => {
         const requestId = `dsh_${crypto.randomBytes(4).toString('hex')}`
         let capturedTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
         let exactTelemetry: import('@shared/types').AgentTelemetrySnapshot | undefined
@@ -313,11 +330,20 @@ export class StudioRuntime {
           selection.contextWindowOverride ||
           this.store.getConfig().cliContextWindows?.[selection.backendId] ||
           this.store.getApiSecrets()[selection.backendId]?.contextWindowTokens
+        const estimatedPromptText = [
+          systemPrompt,
+          ...(historyMessages ?? []).map((m) => m.content),
+          historyMessages && historyMessages.length > 0 && deltaUserPrompt !== undefined
+            ? deltaUserPrompt
+            : userPrompt
+        ]
+          .filter(Boolean)
+          .join('\n')
         const tracker = this.tokenMeter.createStreamTracker({
           backendId: selection.backendId,
           model: selection.model,
           contextWindowTokens: effectiveContextWindow,
-          promptText: `${systemPrompt}\n${userPrompt}`,
+          promptText: estimatedPromptText,
           sourceLabel: selection.backendId.startsWith('api-') ? 'API 精确遥测' : 'CLI 实时估算'
         })
         const effectiveProjectRoot = projectRoot || this.store.ensureEmptySandboxDir()
@@ -326,6 +352,10 @@ export class StudioRuntime {
           selection,
           systemPrompt,
           userPrompt,
+          historyMessages,
+          deltaUserPrompt,
+          resumeNativeSession,
+          sessionId: cliSessionId,
           imageAttachments,
           pureDialogue,
           readOnlyTools,
@@ -358,6 +388,7 @@ export class StudioRuntime {
         return {
           fullText: res.fullText,
           thinkingText: res.thinkingText,
+          sessionId: res.sessionId,
           telemetry: finalTelemetry,
           toolLogs: res.toolLogs,
           durationMs: res.durationMs
@@ -414,6 +445,9 @@ export class StudioRuntime {
     selection: AgentSelection
     systemPrompt: string
     userPrompt: string
+    historyMessages?: import('./bridge/types').AgentHistoryMessage[]
+    deltaUserPrompt?: string
+    resumeNativeSession?: boolean
     imageAttachments?: ChatImageAttachment[]
     pureDialogue?: boolean
     readOnlyTools?: boolean
@@ -1757,6 +1791,8 @@ export class StudioRuntime {
           wordsPerChapter?: number
           stopAfterStage?: import('@shared/types').MilestoneStopAt
           reviewMode?: ReviewMode
+          worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+          proseReviewTiming?: import('@shared/types').ProseReviewTiming
           writingStyle?: string
           writingStyleCustom?: string
           teamEnabled?: boolean
@@ -1773,8 +1809,15 @@ export class StudioRuntime {
             targetWordCount: params?.targetWordCount,
             wordCountToleranceMode: params?.wordCountToleranceMode,
             wordCountTolerancePct: params?.wordCountTolerancePct,
+            deliveryBatchMode: params?.deliveryBatchMode,
+            deliveryChapterCount: params?.deliveryChapterCount,
+            chapterAllocationMode: params?.chapterAllocationMode,
+            plannedChapterCount: params?.plannedChapterCount,
+            wordsPerChapter: params?.wordsPerChapter,
             stopAfterStage: params?.stopAfterStage,
             reviewMode: params?.reviewMode,
+            worldOutlineReviewPolicy: params?.worldOutlineReviewPolicy,
+            proseReviewTiming: params?.proseReviewTiming,
             writingStyle: params?.writingStyle,
             writingStyleCustom: params?.writingStyleCustom,
             teamEnabled: params?.teamEnabled,
@@ -1822,6 +1865,8 @@ export class StudioRuntime {
           plannedChapterCount?: number
           wordsPerChapter?: number
           reviewMode?: ReviewMode
+          worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+          proseReviewTiming?: import('@shared/types').ProseReviewTiming
           writingStyle?: string
           writingStyleCustom?: string
           teamEnabled?: boolean
@@ -1906,6 +1951,8 @@ export class StudioRuntime {
             plannedChapterCount: params.plannedChapterCount,
             wordsPerChapter: params.wordsPerChapter,
             reviewMode: params.reviewMode,
+            worldOutlineReviewPolicy: params.worldOutlineReviewPolicy,
+            proseReviewTiming: params.proseReviewTiming,
             writingStyle: params.writingStyle,
             writingStyleCustom: params.writingStyleCustom,
             teamEnabled: params.teamEnabled,
@@ -2021,6 +2068,8 @@ export class StudioRuntime {
           planId: string
           confirmed: boolean
           reviewMode: ReviewMode
+          worldOutlineReviewPolicy?: import('@shared/types').WorldOutlineReviewPolicy
+          proseReviewTiming?: import('@shared/types').ProseReviewTiming
           title?: string
           mode?: CreationMode
           subTemplate?: SubTemplateId
@@ -2067,6 +2116,8 @@ export class StudioRuntime {
           confirmCardId: params.planId,
           overrides: {
             reviewMode: params.reviewMode,
+            worldOutlineReviewPolicy: params.worldOutlineReviewPolicy,
+            proseReviewTiming: params.proseReviewTiming,
             title: params.title,
             mode: params.mode,
             subTemplate: params.subTemplate,

@@ -5,16 +5,20 @@ import type {
   ChapterAllocationMode,
   CreationMode,
   DeliveryBatchMode,
+  ProseReviewTiming,
   ReviewMode,
-  SubTemplateId
+  SubTemplateId,
+  WorldOutlineReviewPolicy
 } from '@shared/types'
 import {
   CHAPTER_ALLOCATION_OPTIONS,
   CREATION_MODE_META,
   DELIVERY_BATCH_OPTIONS,
+  PROSE_REVIEW_TIMING_OPTIONS,
   REVIEW_MODE_OPTIONS,
   WORD_COUNT_PRESETS,
   WORD_COUNT_TOLERANCE_OPTIONS,
+  WORLD_OUTLINE_REVIEW_POLICY_OPTIONS,
   buildSpecChangePrompt,
   buildWordCountDirective,
   computeChapterAllocationSummary,
@@ -100,6 +104,12 @@ export const CreationSpecModal: React.FC<CreationSpecModalProps> = ({
     initialSpec.wordsPerChapter || 3000
   )
   const [nextReview, setNextReview] = useState<ReviewMode>(initialSpec.reviewMode)
+  const [nextWoReviewPolicy, setNextWoReviewPolicy] = useState<WorldOutlineReviewPolicy>(
+    initialSpec.worldOutlineReviewPolicy || 'follow'
+  )
+  const [nextProseTiming, setNextProseTiming] = useState<ProseReviewTiming>(
+    initialSpec.proseReviewTiming || 'after-complete'
+  )
   const [nextStyle, setNextStyle] = useState<string>(initialSpec.writingStyle || 'auto')
   const [nextStyleCustom, setNextStyleCustom] = useState<string>(initialSpec.writingStyleCustom || '')
   const [extraNote, setExtraNote] = useState('')
@@ -124,6 +134,8 @@ export const CreationSpecModal: React.FC<CreationSpecModalProps> = ({
     setNextPlannedChapters(initialSpec.plannedChapterCount || 30)
     setNextWordsPerChapter(initialSpec.wordsPerChapter || 3000)
     setNextReview(initialSpec.reviewMode)
+    setNextWoReviewPolicy(initialSpec.worldOutlineReviewPolicy || 'follow')
+    setNextProseTiming(initialSpec.proseReviewTiming || 'after-complete')
     setNextStyle(initialSpec.writingStyle || 'auto')
     setNextStyleCustom(initialSpec.writingStyleCustom || '')
     setExtraNote('')
@@ -152,6 +164,8 @@ export const CreationSpecModal: React.FC<CreationSpecModalProps> = ({
       wordsPerChapter:
         nextAllocMode === 'by-words-per-chapter' ? nextWordsPerChapter : undefined,
       reviewMode: nextReview,
+      worldOutlineReviewPolicy: nextWoReviewPolicy,
+      proseReviewTiming: nextProseTiming,
       writingStyle: nextStyle,
       writingStyleCustom: nextStyle === 'custom' ? nextStyleCustom : ''
     }),
@@ -167,6 +181,8 @@ export const CreationSpecModal: React.FC<CreationSpecModalProps> = ({
       nextPlannedChapters,
       nextWordsPerChapter,
       nextReview,
+      nextWoReviewPolicy,
+      nextProseTiming,
       nextStyle,
       nextStyleCustom
     ]
@@ -436,6 +452,56 @@ export const CreationSpecModal: React.FC<CreationSpecModalProps> = ({
                     {r.label}
                   </button>
                 ))}
+              </div>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <div className="text-[0.75rem] font-medium text-text-muted">大纲 / 世界观审查</div>
+                  <div className="flex flex-wrap gap-1">
+                    {WORLD_OUTLINE_REVIEW_POLICY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.hint}
+                        data-testid={`spec-modal-wo-review-${opt.id}`}
+                        onClick={() => {
+                          setNextWoReviewPolicy(opt.id)
+                          setPromptDirty(false)
+                        }}
+                        className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                          nextWoReviewPolicy === opt.id
+                            ? 'border-accent bg-accent text-on-accent'
+                            : 'border-border bg-surface text-text-secondary hover:border-accent/40'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[0.75rem] font-medium text-text-muted">正文审查时机</div>
+                  <div className="flex flex-wrap gap-1">
+                    {PROSE_REVIEW_TIMING_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.hint}
+                        data-testid={`spec-modal-prose-timing-${opt.id}`}
+                        onClick={() => {
+                          setNextProseTiming(opt.id)
+                          setPromptDirty(false)
+                        }}
+                        className={`rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition ${
+                          nextProseTiming === opt.id
+                            ? 'border-accent bg-accent text-on-accent'
+                            : 'border-border bg-surface text-text-secondary hover:border-accent/40'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           </div>

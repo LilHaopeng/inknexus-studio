@@ -50,6 +50,7 @@ import type {
   ImportFileRole,
   MilestoneStopAt,
   ProjectSummary,
+  ProseReviewTiming,
   QueuedUserMessage,
   ReviewMode,
   SessionPermissionPolicy,
@@ -57,7 +58,8 @@ import type {
   SubTemplateId,
   SwarmMemberRole,
   WordCountToleranceMode,
-  WorkflowStepRecord
+  WorkflowStepRecord,
+  WorldOutlineReviewPolicy
 } from '@shared/types'
 import { useI18n } from '../i18n'
 import { stripAgentMarkupForDisplay, stripAgentMarkupPreservingMarkdown } from '@shared/agent-markup-filter'
@@ -67,6 +69,8 @@ import { shouldAcceptStreamTelemetry } from '@shared/context-window'
 import {
   CHAPTER_ALLOCATION_OPTIONS,
   DELIVERY_BATCH_OPTIONS,
+  PROSE_REVIEW_TIMING_OPTIONS,
+  WORLD_OUTLINE_REVIEW_POLICY_OPTIONS,
   computeChapterAllocationSummary
 } from '@shared/creation-spec'
 import { isProjectBeingEditedByAgent } from '@shared/workspace-activity'
@@ -124,6 +128,8 @@ interface AgentSessionsBridge {
     plannedChapterCount?: number
     wordsPerChapter?: number
     reviewMode?: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     writingStyle?: string
     writingStyleCustom?: string
     teamEnabled?: boolean
@@ -158,6 +164,8 @@ interface SwarmBoardBridge {
     plannedChapterCount?: number
     wordsPerChapter?: number
     reviewMode?: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     writingStyle?: string
     writingStyleCustom?: string
     teamEnabled?: boolean
@@ -190,6 +198,8 @@ interface SwarmBoardBridge {
     planId: string
     confirmed: boolean
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     title?: string
     mode?: CreationMode
     subTemplate?: SubTemplateId
@@ -389,6 +399,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     setAgentSelection,
     reviewMode,
     setReviewMode,
+    worldOutlineReviewPolicy,
+    setWorldOutlineReviewPolicy,
+    proseReviewTiming,
+    setProseReviewTiming,
     agentSessions,
     setAgentSessions,
     upsertAgentSession,
@@ -449,6 +463,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       setAgentSelection: s.setAgentSelection,
       reviewMode: s.reviewMode,
       setReviewMode: s.setReviewMode,
+      worldOutlineReviewPolicy: s.worldOutlineReviewPolicy,
+      setWorldOutlineReviewPolicy: s.setWorldOutlineReviewPolicy,
+      proseReviewTiming: s.proseReviewTiming,
+      setProseReviewTiming: s.setProseReviewTiming,
       agentSessions: s.agentSessions,
       setAgentSessions: s.setAgentSessions,
       upsertAgentSession: s.upsertAgentSession,
@@ -499,6 +517,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   const [plannedChapterCount, setPlannedChapterCount] = useState<number>(10)
   const [wordsPerChapter, setWordsPerChapter] = useState<number>(2500)
   const [composerReviewMode, setComposerReviewMode] = useState<ReviewMode>(reviewMode || 'single')
+  const [composerWoReviewPolicy, setComposerWoReviewPolicy] = useState<WorldOutlineReviewPolicy>(
+    worldOutlineReviewPolicy || 'follow'
+  )
+  const [composerProseTiming, setComposerProseTiming] = useState<ProseReviewTiming>(
+    proseReviewTiming || 'after-complete'
+  )
   const [writingStyle, setWritingStyle] = useState<string>('auto')
   const [writingStyleCustom, setWritingStyleCustom] = useState<string>('')
   const [genreExplicitlyChosen, setGenreExplicitlyChosen] = useState<boolean>(false)
@@ -633,6 +657,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       cp?.plannedChapterCount,
       cp?.wordsPerChapter,
       cp?.reviewMode,
+      cp?.worldOutlineReviewPolicy,
+      cp?.proseReviewTiming,
       cp?.writingStyle,
       cp?.writingStyleCustom,
       cp?.genreExplicitlyChosen
@@ -655,6 +681,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       setPlannedChapterCount(activeSession.creationParams.plannedChapterCount || 10)
       setWordsPerChapter(activeSession.creationParams.wordsPerChapter || 2500)
       setComposerReviewMode(activeSession.creationParams.reviewMode)
+      setComposerWoReviewPolicy(
+        activeSession.creationParams.worldOutlineReviewPolicy || worldOutlineReviewPolicy || 'follow'
+      )
+      setComposerProseTiming(
+        activeSession.creationParams.proseReviewTiming || proseReviewTiming || 'after-complete'
+      )
       setWritingStyle(activeSession.creationParams.writingStyle || 'auto')
       setWritingStyleCustom(activeSession.creationParams.writingStyleCustom || '')
       setGenreExplicitlyChosen(
@@ -1215,6 +1247,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         wordCountToleranceMode: toleranceMode,
         wordCountTolerancePct: toleranceMode === 'pm-custom' ? tolerancePct : undefined,
         reviewMode: composerReviewMode,
+        worldOutlineReviewPolicy: composerWoReviewPolicy,
+        proseReviewTiming: composerProseTiming,
         writingStyle,
         writingStyleCustom: writingStyle === 'custom' ? writingStyleCustom : '',
         teamEnabled: true,
@@ -1236,6 +1270,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         wordCountToleranceMode: toleranceMode,
         wordCountTolerancePct: toleranceMode === 'pm-custom' ? tolerancePct : undefined,
         reviewMode: composerReviewMode,
+        worldOutlineReviewPolicy: composerWoReviewPolicy,
+        proseReviewTiming: composerProseTiming,
         writingStyle,
         writingStyleCustom: writingStyle === 'custom' ? writingStyleCustom : '',
         teamEnabled: true
@@ -1260,6 +1296,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     toleranceMode,
     tolerancePct,
     composerReviewMode,
+    composerWoReviewPolicy,
+    composerProseTiming,
     writingStyle,
     writingStyleCustom,
     agentSelection,
@@ -1639,6 +1677,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       overrideSpec?.wordsPerChapter ??
       (effAllocMode === 'by-words-per-chapter' ? wordsPerChapter : undefined)
     const effReview = overrideSpec?.reviewMode ?? composerReviewMode
+    const effWoReviewPolicy = overrideSpec?.worldOutlineReviewPolicy ?? composerWoReviewPolicy
+    const effProseTiming = overrideSpec?.proseReviewTiming ?? composerProseTiming
     const effStyle = overrideSpec?.writingStyle ?? writingStyle
     const effStyleCustom =
       overrideSpec?.writingStyleCustom ?? (effStyle === 'custom' ? writingStyleCustom : '')
@@ -1650,6 +1690,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     setSendingTurnSessionId(targetSid)
     setHandoffBanner(null)
     setReviewMode(effReview, false)
+    setWorldOutlineReviewPolicy(effWoReviewPolicy)
+    setProseReviewTiming(effProseTiming)
 
     const userPromptToSend =
       rawText ||
@@ -1706,6 +1748,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           plannedChapterCount: effPlannedChapters,
           wordsPerChapter: effWordsPerChapter,
           reviewMode: effReview,
+          worldOutlineReviewPolicy: effWoReviewPolicy,
+          proseReviewTiming: effProseTiming,
           writingStyle: effStyle,
           writingStyleCustom: effStyleCustom,
           teamEnabled: true,
@@ -1772,6 +1816,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           subTemplate: effSub,
           targetWordCount: effWords,
           reviewMode: effReview,
+          worldOutlineReviewPolicy: effWoReviewPolicy,
+          proseReviewTiming: effProseTiming,
           writingStyle: effStyle,
           writingStyleCustom: effStyleCustom,
           teamEnabled: true
@@ -1909,6 +1955,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     planId: string
     confirmed: boolean
     reviewMode: ReviewMode
+    worldOutlineReviewPolicy?: WorldOutlineReviewPolicy
+    proseReviewTiming?: ProseReviewTiming
     title?: string
     mode?: CreationMode
     subTemplate?: SubTemplateId
@@ -1934,6 +1982,14 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     setCardBusySessionId(targetSid)
     setStreamingState({ streamingSessionId: targetSid, streamingStartedAt: Date.now() })
     setReviewMode(params.reviewMode, true)
+    if (params.worldOutlineReviewPolicy) {
+      setComposerWoReviewPolicy(params.worldOutlineReviewPolicy)
+      setWorldOutlineReviewPolicy(params.worldOutlineReviewPolicy)
+    }
+    if (params.proseReviewTiming) {
+      setComposerProseTiming(params.proseReviewTiming)
+      setProseReviewTiming(params.proseReviewTiming)
+    }
     try {
       if (swarmBoard?.confirmAndDispatch) {
         if (
@@ -2595,6 +2651,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           targetWordCount,
           wordCountToleranceMode: toleranceMode,
           reviewMode: composerReviewMode,
+          worldOutlineReviewPolicy: composerWoReviewPolicy,
+          proseReviewTiming: composerProseTiming,
           selection: agentSelection
         })
         if (launch.projectRoots && launch.projectRoots.length > 0 && sessionsApi.updatePermission) {
@@ -2630,6 +2688,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       plannedChapterCount: chapterAllocationMode === 'by-chapter-count' ? plannedChapterCount : undefined,
       wordsPerChapter: chapterAllocationMode === 'by-words-per-chapter' ? wordsPerChapter : undefined,
       reviewMode: composerReviewMode,
+      worldOutlineReviewPolicy: composerWoReviewPolicy,
+      proseReviewTiming: composerProseTiming,
       writingStyle,
       writingStyleCustom
     }),
@@ -2645,6 +2705,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       plannedChapterCount,
       wordsPerChapter,
       composerReviewMode,
+      composerWoReviewPolicy,
+      composerProseTiming,
       writingStyle,
       writingStyleCustom
     ]
@@ -3569,6 +3631,54 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                             )}
                           </span>
                         )}
+                      </div>
+                    </div>
+
+                    {/* Row 3.5: World/Outline Review Policy & Prose Review Timing */}
+                    <div className="grid grid-cols-1 gap-2 rounded-xl border border-border/60 bg-surface/65 p-2 sm:grid-cols-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="shrink-0 text-xs text-text-muted">大纲/世界观：</span>
+                        {WORLD_OUTLINE_REVIEW_POLICY_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.hint}
+                            data-testid={`composer-wo-review-${opt.id}`}
+                            onClick={() => {
+                              setComposerWoReviewPolicy(opt.id)
+                              setWorldOutlineReviewPolicy(opt.id)
+                            }}
+                            className={`rounded-lg border px-2 py-0.5 text-xs font-medium transition ${
+                              composerWoReviewPolicy === opt.id
+                                ? 'border-accent bg-accent text-on-accent'
+                                : 'border-border bg-surface text-text-secondary hover:border-accent/40 hover:text-text-primary'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="shrink-0 text-xs text-text-muted">正文审查：</span>
+                        {PROSE_REVIEW_TIMING_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.hint}
+                            data-testid={`composer-prose-timing-${opt.id}`}
+                            onClick={() => {
+                              setComposerProseTiming(opt.id)
+                              setProseReviewTiming(opt.id)
+                            }}
+                            className={`rounded-lg border px-2 py-0.5 text-xs font-medium transition ${
+                              composerProseTiming === opt.id
+                                ? 'border-accent bg-accent text-on-accent'
+                                : 'border-border bg-surface text-text-secondary hover:border-accent/40 hover:text-text-primary'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
 
@@ -4553,6 +4663,14 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           if (nextSpec.plannedChapterCount) setPlannedChapterCount(nextSpec.plannedChapterCount)
           if (nextSpec.wordsPerChapter) setWordsPerChapter(nextSpec.wordsPerChapter)
           setComposerReviewMode(nextSpec.reviewMode)
+          if (nextSpec.worldOutlineReviewPolicy) {
+            setComposerWoReviewPolicy(nextSpec.worldOutlineReviewPolicy)
+            setWorldOutlineReviewPolicy(nextSpec.worldOutlineReviewPolicy)
+          }
+          if (nextSpec.proseReviewTiming) {
+            setComposerProseTiming(nextSpec.proseReviewTiming)
+            setProseReviewTiming(nextSpec.proseReviewTiming)
+          }
           setWritingStyle(nextSpec.writingStyle || 'auto')
           setWritingStyleCustom(nextSpec.writingStyleCustom || '')
           setSpecLocked(true)
