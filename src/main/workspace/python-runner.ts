@@ -6,6 +6,7 @@ import type { CreationMode, LintIssue, LintReport, SkillId } from '@shared/types
 import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
 import { buildPythonEnvWithDeps, findRealPythonAsync } from '../installer/windows-env-setup'
 import { SkillLoader } from '../orchestrator/skill-loader'
+import { isSubstantiveExportFile } from './project-export'
 
 function escapeXml(text: string): string {
   return text
@@ -110,7 +111,7 @@ export function buildSimpleDocxBuffer(title: string, sections: Array<{ heading: 
         `<w:p><w:pPr><w:spacing w:before="200" w:after="120"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:t>${escapeXml(sec.heading)}</w:t></w:r></w:p>`
       )
     }
-    for (const line of sec.body.split(/\r?\n/)) {
+    for (const line of sec.body.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)) {
       const cleanLine = line.replace(/^#{1,6}\s+/, '').trim()
       if (!cleanLine) continue
       paragraphsXml.push(
@@ -164,8 +165,9 @@ function collectChapterFiles(projectRoot: string, mode: CreationMode): Array<{ h
       const full = path.join(dir, ent.name)
       if (seen.has(full.toLowerCase())) continue
       seen.add(full.toLowerCase())
+      if (!isSubstantiveExportFile(full)) continue
       const raw = fs.readFileSync(full, 'utf8')
-      const clean = stripAgentMarkupForDisplay(raw)
+      const clean = stripAgentMarkupForDisplay(raw).replace(/<!--[\s\S]*?-->/g, '').trim()
       const heading = ent.name.replace(/\.(md|txt)$/i, '')
       chapters.push({ heading, body: clean })
     }
@@ -409,10 +411,11 @@ export class PythonRunner {
   async exportSelectedAssets(params: {
     projectRoot: string
     title: string
-    category: 'world' | 'outline' | 'prose'
+    category: 'world' | 'outline' | 'prose' | 'mixed'
     relPaths: string[]
     mergeMode: 'merged' | 'separate'
     outputDir?: string
+    preferredFileName?: string
   }): Promise<{ ok: boolean; outputFiles: string[]; outputDir: string; message: string }> {
     const resolvedRoot = path.resolve(params.projectRoot)
     const deliveryDir = params.outputDir?.trim()
@@ -429,7 +432,7 @@ export class PythonRunner {
       }
       if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue
       const raw = fs.readFileSync(abs, 'utf8')
-      const clean = stripAgentMarkupForDisplay(raw)
+      const clean = stripAgentMarkupForDisplay(raw).replace(/<!--[\s\S]*?-->/g, '').trim()
       const heading = path.basename(abs).replace(/\.(md|txt|docx|pdf)$/i, '')
       sections.push({ heading, body: clean })
     }
@@ -470,7 +473,10 @@ export class PythonRunner {
 
     let outFileName = `《${safeTitle}》_导出.docx`
     let docTitle = params.title
-    if (params.category === 'world') {
+    if (params.category === 'mixed') {
+      outFileName = `《${safeTitle}》_交付.docx`
+      docTitle = `《${params.title}》世界观与大纲交付稿`
+    } else if (params.category === 'world') {
       outFileName = `《${safeTitle}》_世界观设定集.docx`
       docTitle = `《${params.title}》世界观设定集`
     } else if (params.category === 'outline') {
@@ -483,6 +489,9 @@ export class PythonRunner {
     } else {
       outFileName = `《${safeTitle}》_精选正文(${sections.length}章).docx`
       docTitle = `《${params.title}》精选正文`
+    }
+    if (params.preferredFileName?.trim()) {
+      outFileName = params.preferredFileName.trim()
     }
 
     const outPath = path.join(deliveryDir, outFileName)

@@ -3,7 +3,7 @@ import os from 'os'
 import path from 'path'
 import JSZip from 'jszip'
 import type { ExportFormat, ExportScope, ProjectExportAvailability } from '@shared/types'
-import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
+import { stripAgentMarkupForDisplay, stripAgentMarkupPreservingMarkdown } from '../../shared/agent-markup-filter'
 import { SkillLoader } from '../orchestrator/skill-loader'
 import { AppDataStore } from '../storage/appdata-store'
 import { PythonRunner } from './python-runner'
@@ -13,6 +13,11 @@ export interface ExportableAssetFile {
   absPath: string
   heading: string
   category: 'world' | 'outline' | 'prose' | 'other'
+}
+
+export interface SelectedDeliverableAssets {
+  category: 'prose' | 'outline' | 'world' | 'mixed'
+  files: Array<ExportableAssetFile & { wordCount: number }>
 }
 
 const IGNORED_EXPORT_DIRS = new Set(['.git', 'node_modules', '交付', '版本', '.backups', '.raw-backup'])
@@ -25,6 +30,7 @@ function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'o
 
   if (
     norm.startsWith('设定/') ||
+    norm === '规划/worldplan.md' ||
     /世界观|设定|规则|人物卡|角色状态/.test(base)
   ) {
     return 'world'
@@ -33,6 +39,7 @@ function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'o
   if (
     norm.startsWith('大纲/') ||
     norm.startsWith('阶段细纲/') ||
+    norm === '规划/outlineplan.md' ||
     /大纲|细纲|故事dna|故事架构|脑洞与节拍|季播总案|卡点|伏笔/.test(base)
   ) {
     return 'outline'
@@ -47,6 +54,164 @@ function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'o
   }
 
   return 'other'
+}
+
+export function countSubstantiveBodyChars(markdown: string): number {
+  const withoutComments = markdown.replace(/<!--[\s\S]*?-->/g, '')
+  const clean = stripAgentMarkupPreservingMarkdown(withoutComments)
+  const placeholderTokenRe =
+    /\[(?:待填写|待补充|待写作|待定调|试写确认后填入|试写定调后固化|外貌锚点|空间锚点|音色\/语速|TODO|TBD)\]/i
+  let count = 0
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (/^#{1,6}\s+/.test(line)) continue
+    if (/^[-*_]{3,}\s*$/.test(line)) continue
+    if (
+      line === '- 当前进度：立项待试写' ||
+      line === '- 红果 40× 合规红线：单集旁白/OS 占比 ≤ 20%，以角色口型对白推进' ||
+      line === '- **红果 40× 合规红线**：单集旁白/OS 占比 ≤ 20%，以角色口型对白推进' ||
+      /^[-*]\s*\*\*(?:体量模板|剧种模板)\*\*\s*[:：]\s*(?:flash\s*\(1-3万字\)|microdrama\s*\(2-5万字\)|ai-drama|comic-drama|shadiao)\s*$/i.test(
+        line
+      )
+    ) {
+      continue
+    }
+    if (/^[-*]\s*(?:\*\*[^*]+\*\*|[^:：]+)\s*[:：]\s*$/.test(line)) continue
+    if (
+      /^[-*]\s*(?:\*\*[^*]+\*\*|[^:：]+)\s*[:：]\s*\[?(?:待填写|待补充|待写作|待定调|试写确认后填入|试写定调后固化|外貌锚点|空间锚点|音色\/语速|TODO|TBD)\]?\s*$/i.test(
+        line
+      )
+    ) {
+      continue
+    }
+    if (
+      placeholderTokenRe.test(line) &&
+      line.replace(placeholderTokenRe, '').replace(/[-*:\s`"'()（）]/g, '').length < 6
+    ) {
+      continue
+    }
+    if (line.startsWith('|') && line.endsWith('|')) {
+      const cells = line
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim())
+      const joined = cells.join('|')
+      if (
+        cells.every((c) => !c || /^:?-{2,}:?$/.test(c) || placeholderTokenRe.test(c)) ||
+        joined === '节次|核心冲突|爽点维度|钩子' ||
+        joined === '第1节|开篇入局||'
+      ) {
+        continue
+      }
+    }
+    count += line.replace(/\s+/g, '').length
+  }
+  return count
+}
+
+export function isSubstantiveExportFile(absPath: string): boolean {
+  try {
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return false
+    const raw = fs.readFileSync(absPath, 'utf8')
+    return countSubstantiveBodyChars(raw) > 0
+  } catch {
+    return false
+  }
+}
+
+export function selectDeliverableAssets(
+  projectRoot: string,
+  deliveredFiles: string[] = []
+): SelectedDeliverableAssets {
+  const resolvedRoot = path.resolve(projectRoot)
+  const buildEntry = (relRaw: string, absPath: string): (ExportableAssetFile & { wordCount: number }) | null => {
+    try {
+      if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return null
+      const raw = fs.readFileSync(absPath, 'utf8')
+      if (countSubstantiveBodyChars(raw) <= 0) return null
+      const clean = stripAgentMarkupForDisplay(raw)
+      const relPath = relRaw.replace(/\\/g, '/')
+      const heading = path.basename(absPath).replace(/\.(md|txt)$/i, '')
+      return {
+        relPath,
+        absPath,
+        heading,
+        category: classifyExportFile(relPath),
+        wordCount: clean.replace(/\s+/g, '').length
+      }
+    } catch {
+      return null
+    }
+  }
+
+  const dedupeMirrors = (
+    items: Array<ExportableAssetFile & { wordCount: number }>
+  ): Array<ExportableAssetFile & { wordCount: number }> => {
+    const hasSettingWorld = items.some((i) => i.relPath.toLowerCase().startsWith('设定/'))
+    const hasOutlineAsset = items.some(
+      (i) => i.relPath.toLowerCase().startsWith('大纲/') || i.relPath.toLowerCase().startsWith('阶段细纲/')
+    )
+    const filtered = items.filter((i) => {
+      const lower = i.relPath.toLowerCase()
+      if (lower === '规划/worldplan.md' && hasSettingWorld) return false
+      if (lower === '规划/outlineplan.md' && hasOutlineAsset) return false
+      if ((hasSettingWorld || hasOutlineAsset) && lower.startsWith('追踪/')) return false
+      return true
+    })
+    const nonPlan = filtered.filter((i) => i.relPath.toLowerCase() !== '规划/plan.md')
+    return nonPlan.length > 0 ? nonPlan : filtered
+  }
+
+  const pickByPriority = (
+    candidates: Array<ExportableAssetFile & { wordCount: number }>
+  ): SelectedDeliverableAssets | null => {
+    const cleaned = dedupeMirrors(candidates)
+    if (cleaned.length === 0) return null
+
+    const prose = cleaned.filter((f) => f.category === 'prose')
+    if (prose.length > 0) {
+      return { category: 'prose', files: prose }
+    }
+
+    const world = cleaned.filter((f) => f.category === 'world')
+    const outline = cleaned.filter((f) => f.category === 'outline')
+    if (world.length > 0 || outline.length > 0) {
+      const ordered = [...world, ...outline]
+      const category: SelectedDeliverableAssets['category'] =
+        world.length > 0 && outline.length > 0 ? 'mixed' : outline.length > 0 ? 'outline' : 'world'
+      return { category, files: ordered }
+    }
+
+    return { category: 'mixed', files: cleaned }
+  }
+
+  // 1. Inspect files actually delivered in this run
+  const deliveredEntries: Array<ExportableAssetFile & { wordCount: number }> = []
+  const seenRel = new Set<string>()
+  for (const rel of deliveredFiles) {
+    const normRel = rel.replace(/\\/g, '/').replace(/^\.?\//, '')
+    if (!normRel || seenRel.has(normRel.toLowerCase())) continue
+    const abs = path.resolve(resolvedRoot, ...normRel.split('/'))
+    if (!abs.toLowerCase().startsWith(resolvedRoot.toLowerCase() + path.sep)) continue
+    seenRel.add(normRel.toLowerCase())
+    const entry = buildEntry(normRel, abs)
+    if (entry) deliveredEntries.push(entry)
+  }
+
+  const fromDelivered = pickByPriority(deliveredEntries)
+  if (fromDelivered) return fromDelivered
+
+  // 2. Fallback: scan substantive files across the project workspace
+  const scannedEntries: Array<ExportableAssetFile & { wordCount: number }> = []
+  for (const item of scanExportableAssets(resolvedRoot)) {
+    const entry = buildEntry(item.relPath, item.absPath)
+    if (entry) scannedEntries.push(entry)
+  }
+  const fromScan = pickByPriority(scannedEntries)
+  if (fromScan) return fromScan
+
+  return { category: 'world', files: [] }
 }
 
 export function scanExportableAssets(projectRoot: string): ExportableAssetFile[] {

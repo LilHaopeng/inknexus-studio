@@ -81,7 +81,7 @@ import {
 import { parseReviewOutput } from '../swarm/swarm-coordinator'
 import { computeSessionTitle } from '@shared/session-title'
 import { ProjectManager } from '../workspace/project-manager'
-import { scanExportableAssets } from '../workspace/project-export'
+import { selectDeliverableAssets } from '../workspace/project-export'
 import { buildSimpleDocxBuffer } from '../workspace/python-runner'
 import type { NovelCordisKernel } from './cordis-kernel'
 import { NovelToolExecutor } from './novel-tools-plugin'
@@ -2402,42 +2402,16 @@ export class InsGroupEngine {
     }
 
     try {
-      const assets = scanExportableAssets(params.projectRoot)
-      const proseAssets = assets.filter((f) => f.category === 'prose')
-      const outlineAssets = assets.filter((f) => f.category === 'outline')
-      const worldAssets = assets.filter((f) => f.category === 'world')
+      const selected = selectDeliverableAssets(params.projectRoot, params.deliveredFiles)
+      if (selected.files.length === 0) return null
 
-      let selected = proseAssets
-      if (selected.length === 0) selected = outlineAssets
-      if (selected.length === 0) selected = worldAssets
-
-      const sections: Array<{ heading: string; body: string }> = []
-      if (selected.length > 0) {
-        for (const item of selected) {
-          const raw = fs.readFileSync(item.absPath, 'utf8')
-          const clean = stripAgentMarkupForDisplay(raw).trim()
-          if (!clean) continue
-          sections.push({ heading: item.heading, body: clean })
+      const sections = selected.files.map((item) => {
+        const raw = fs.readFileSync(item.absPath, 'utf8')
+        return {
+          heading: item.heading,
+          body: stripAgentMarkupForDisplay(raw).trim()
         }
-      } else {
-        for (const rel of params.deliveredFiles) {
-          try {
-            const abs = this.projectManager.assertInsideProject(params.projectRoot, rel)
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue
-            const raw = fs.readFileSync(abs, 'utf8')
-            const clean = stripAgentMarkupForDisplay(raw).trim()
-            if (!clean) continue
-            sections.push({
-              heading: path.basename(abs).replace(/\.(md|txt)$/i, ''),
-              body: clean
-            })
-          } catch {
-            // skip invalid relative path
-          }
-        }
-      }
-
-      if (sections.length === 0) return null
+      })
 
       const deliveryDir = path.join(params.projectRoot, '交付')
       fs.mkdirSync(deliveryDir, { recursive: true })
@@ -2447,7 +2421,7 @@ export class InsGroupEngine {
       const buf = buildSimpleDocxBuffer(params.title, sections)
       fs.writeFileSync(outPath, buf)
 
-      const wordCount = sections.reduce((sum, s) => sum + s.body.replace(/\s+/g, '').length, 0)
+      const wordCount = selected.files.reduce((sum, item) => sum + item.wordCount, 0)
       return {
         filePath: outPath,
         fileName,
@@ -5439,6 +5413,7 @@ export class InsGroupEngine {
     const delivStart = Date.now()
     syncLiveStep(deliveryTask.id, { status: 'in_progress', startedAt: delivStart }, deliveryTask.title)
     const deliveredFiles = Array.from(changedFiles)
+    const selectedAssets = selectDeliverableAssets(projectRoot, deliveredFiles)
     const primaryArtifact = deliveredFiles[deliveredFiles.length - 1] || draftRelPath
     const docxDeliverable = await this.generateDeliverableDocx({
       projectRoot,
@@ -5446,10 +5421,18 @@ export class InsGroupEngine {
       mode,
       deliveredFiles
     })
+    const effectiveSummaryLine =
+      selectedAssets.files.length > 0
+        ? `- 本轮有效产出：${selectedAssets.files.map((f) => `\`${f.relPath}\`（约 ${f.wordCount.toLocaleString()} 字）`).join('、')}`
+        : `- 产物路径：\`${primaryArtifact}\`${runWriter ? `（约 ${currentDraft.replace(/\s+/g, '').length} 字）` : ''}`
     const summaryText = [
       `《${title}》本轮协同创作已交付：`,
-      `- 产物路径：\`${primaryArtifact}\`${runWriter ? `（约 ${currentDraft.replace(/\s+/g, '').length} 字）` : ''}`,
-      ...(docxDeliverable ? [`- 成稿文档：\`${docxDeliverable.fileName}\`（点击下方卡片可直接用默认软件查看，右下角标支持复制文件与另存为）`] : []),
+      effectiveSummaryLine,
+      ...(docxDeliverable
+        ? [
+            `- 成稿文档：\`${docxDeliverable.fileName}\`（${docxDeliverable.chapterCount ?? selectedAssets.files.length} 篇有效资产 · 约 ${(docxDeliverable.wordCount ?? selectedAssets.files.reduce((sum, f) => sum + f.wordCount, 0)).toLocaleString()} 字，点击下方卡片可直接用默认软件查看，右下角标支持复制文件与另存为）`
+          ]
+        : []),
       `- 篇幅与交付规划：${allocationSummary.label}`,
       reviewLogs.length
         ? `- 审查轨迹：\n  ${reviewLogs.join('\n  ')}`
