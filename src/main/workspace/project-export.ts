@@ -3,7 +3,7 @@ import os from 'os'
 import path from 'path'
 import JSZip from 'jszip'
 import type { ExportFormat, ExportScope, ProjectExportAvailability } from '@shared/types'
-import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
+import { stripAgentMarkupForDisplay, stripAgentMarkupPreservingMarkdown } from '../../shared/agent-markup-filter'
 import { SkillLoader } from '../orchestrator/skill-loader'
 import { AppDataStore } from '../storage/appdata-store'
 import { PythonRunner } from './python-runner'
@@ -57,15 +57,53 @@ function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'o
 }
 
 export function countSubstantiveBodyChars(markdown: string): number {
-  const clean = stripAgentMarkupForDisplay(markdown)
+  const withoutComments = markdown.replace(/<!--[\s\S]*?-->/g, '')
+  const clean = stripAgentMarkupPreservingMarkdown(withoutComments)
+  const placeholderTokenRe =
+    /\[(?:待填写|待补充|待写作|待定调|试写确认后填入|试写定调后固化|外貌锚点|空间锚点|音色\/语速|TODO|TBD)\]/i
   let count = 0
   for (const rawLine of clean.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line) continue
     if (/^#{1,6}\s+/.test(line)) continue
     if (/^[-*_]{3,}\s*$/.test(line)) continue
-    if (/^[-*]\s*\*{0,2}[^:：]+\*{0,2}\s*[:：]\s*\[?(?:待填写|待补充|待写作|TODO|TBD)\]?\s*$/i.test(line)) {
+    if (
+      line === '- 当前进度：立项待试写' ||
+      line === '- 红果 40× 合规红线：单集旁白/OS 占比 ≤ 20%，以角色口型对白推进' ||
+      line === '- **红果 40× 合规红线**：单集旁白/OS 占比 ≤ 20%，以角色口型对白推进' ||
+      /^[-*]\s*\*\*(?:体量模板|剧种模板)\*\*\s*[:：]\s*(?:flash\s*\(1-3万字\)|microdrama\s*\(2-5万字\)|ai-drama|comic-drama|shadiao)\s*$/i.test(
+        line
+      )
+    ) {
       continue
+    }
+    if (/^[-*]\s*(?:\*\*[^*]+\*\*|[^:：]+)\s*[:：]\s*$/.test(line)) continue
+    if (
+      /^[-*]\s*(?:\*\*[^*]+\*\*|[^:：]+)\s*[:：]\s*\[?(?:待填写|待补充|待写作|待定调|试写确认后填入|试写定调后固化|外貌锚点|空间锚点|音色\/语速|TODO|TBD)\]?\s*$/i.test(
+        line
+      )
+    ) {
+      continue
+    }
+    if (
+      placeholderTokenRe.test(line) &&
+      line.replace(placeholderTokenRe, '').replace(/[-*:\s`"'()（）]/g, '').length < 6
+    ) {
+      continue
+    }
+    if (line.startsWith('|') && line.endsWith('|')) {
+      const cells = line
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim())
+      const joined = cells.join('|')
+      if (
+        cells.every((c) => !c || /^:?-{2,}:?$/.test(c) || placeholderTokenRe.test(c)) ||
+        joined === '节次|核心冲突|爽点维度|钩子' ||
+        joined === '第1节|开篇入局||'
+      ) {
+        continue
+      }
     }
     count += line.replace(/\s+/g, '').length
   }
@@ -118,6 +156,7 @@ export function selectDeliverableAssets(
       const lower = i.relPath.toLowerCase()
       if (lower === '规划/worldplan.md' && hasSettingWorld) return false
       if (lower === '规划/outlineplan.md' && hasOutlineAsset) return false
+      if ((hasSettingWorld || hasOutlineAsset) && lower.startsWith('追踪/')) return false
       return true
     })
     const nonPlan = filtered.filter((i) => i.relPath.toLowerCase() !== '规划/plan.md')
