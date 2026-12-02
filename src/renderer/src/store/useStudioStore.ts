@@ -297,7 +297,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   updatingAllSkills: false,
   skillsUpdatedNotice: null,
   appInfo: {
-    version: '2.1.11',
+    version: '2.2.0',
     author: '@LilHaopeng',
     repoUrl: 'https://github.com/LilHaopeng/inknexus-studio',
     authorUrl: 'https://github.com/LilHaopeng'
