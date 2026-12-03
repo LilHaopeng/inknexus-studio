@@ -381,7 +381,7 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
 })
 
 describe('Bundled Creative Skills Review Standards & Sync Cleanliness', () => {
-  it('ships uniform review-standards.md & collab-workflow.md without personal or InkNexus-only leaks', () => {
+  it('ships lightweight review-standards.md without collab-workflow.md or personal/InkNexus-only leaks', () => {
     const skillsRoot = path.resolve(__dirname, '../resources/skills')
     const proseSkills = [
       'story-prose-writer',
@@ -391,20 +391,23 @@ describe('Bundled Creative Skills Review Standards & Sync Cleanliness', () => {
     ]
     const allSix = ['story-world-architect', 'story-outline-architect', ...proseSkills]
 
+    const leakPattern = new RegExp(`C:\\\\Users|${'D'}${'backup'}|InkNexus|侧边栏`, 'i')
     for (const sk of proseSkills) {
       const p = path.join(skillsRoot, sk, 'references', 'review-standards.md')
       expect(fs.existsSync(p)).toBe(true)
       const content = fs.readFileSync(p, 'utf8')
       expect(content).toContain('逻辑性')
       expect(content).toContain('遵循度')
+      expect(content).not.toMatch(leakPattern)
+      expect(content).not.toMatch(/@作者|@审查/)
     }
 
-    const leakPattern = new RegExp(`C:\\\\Users|${'D'}${'backup'}|InkNexus|侧边栏`, 'i')
     for (const sk of allSix) {
       const collab = path.join(skillsRoot, sk, 'references', 'collab-workflow.md')
-      expect(fs.existsSync(collab)).toBe(true)
-      const content = fs.readFileSync(collab, 'utf8')
-      expect(content).not.toMatch(leakPattern)
+      expect(fs.existsSync(collab)).toBe(false)
+      const skillMd = fs.readFileSync(path.join(skillsRoot, sk, 'SKILL.md'), 'utf8')
+      expect(skillMd).not.toContain('多智能体协同与统一审查规范')
+      expect(skillMd).not.toMatch(leakPattern)
     }
   })
 

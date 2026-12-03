@@ -287,8 +287,8 @@ export class SkillLoader {
           // Ignore version parse failures and fall back to reference sync
         }
 
-        // Sync core review-standards / collab-workflow reference rules when bundled files are added or updated
-        for (const refFile of ['review-standards.md', 'collab-workflow.md']) {
+        // Sync optional review-standards reference when bundled files are added or updated
+        for (const refFile of ['review-standards.md']) {
           const bundledRef = path.join(srcDir, 'references', refFile)
           if (!fs.existsSync(bundledRef)) continue
           const destRef = path.join(destDir, 'references', refFile)
@@ -296,6 +296,11 @@ export class SkillLoader {
             fs.mkdirSync(path.dirname(destRef), { recursive: true })
             fs.copyFileSync(bundledRef, destRef)
           }
+        }
+        // Remove legacy collab-workflow.md if still present in AppData copy
+        const staleCollab = path.join(destDir, 'references', 'collab-workflow.md')
+        if (fs.existsSync(staleCollab)) {
+          fs.rmSync(staleCollab, { force: true })
         }
       }
     } catch {

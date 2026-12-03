@@ -2,7 +2,7 @@
 name: webnovel-long-studio
 description: 专为 5 万–200 万字+ 商业连载长篇/中长篇网文（番茄、起点、七猫、晋江、刺猬猫）设计的一体化创作工作室，内化番茄官方 12 课反「文风呆板」与长篇防崩文体系。涵盖立项包装、一页轻世界观与防通胀升级卡、立体角色与冲突网、黄金三章原声定调、5–10 章滚动阶段细纲、四表防崩文写作、投稿前必查 A/B 双轨体检、每 10–20 万字阶段复盘“错题本”及纯净 DOCX/TXT 与建书清单导出。默认简体中文。不用于 ≤5 万字超短篇（用 webnovel-short-studio）、需产出书籍级读者设定集的传统出版长篇（用 story-world-architect / story-outline-architect / story-prose-writer）或短剧剧本（用 ai-drama-script-studio）。
 metadata:
-  version: "1.1.1"
+  version: "1.2.0"
 ---
 
 # 商业连载长篇网文创作室
@@ -66,10 +66,3 @@ python <skill-dir>/scripts/lint_long_webnovel.py --file <章节> --platform fanq
 ```text
 python <skill-dir>/scripts/export_long.py --chapters-dir <正文目录> --out-docx <交付>/<书名>.docx --out-txt <交付>/<书名>.txt --title <书名> --author <笔名> [--preset screen|book] [--range 1-10]
 ```
-
-## 多智能体协同与统一审查规范
-
-多智能体编排与盲审交付统一遵循 [collab-workflow.md](references/collab-workflow.md) 与 [review-standards.md](references/review-standards.md)：
-- **角色隔离与直达审查**：主控（Coordinator）只负责规格对齐、四表派工与汇总交付，**严禁代写章节正文或越权替代审查员**；世界观/细纲工程师按需拉起并与作者点对点互通。支持「一次写全文（或整卷）」与「自定义写几章验收」（指定章数或每章字数二选一自动核算篇幅）。作者成稿落盘 `正文/*.md` 后**直接 `@审查1` 触发审查（免主控中转）**，打回直接 `@作者` 返修，全部 `PASS` 后由主控汇总交付。
-- **七维硬审与磁盘实读**：作者自审（`self`）、单独审查（`single`）与高级双审（`advanced`）必须先读磁盘四表、`阶段细纲/*.md` 与 `正文/*.md`，严查战力/账本逻辑、病句套话、投稿级错字标点、篇幅控制、追读节奏、活人感文风与四表细纲遵循度，输出 `PASS` / `REVISE` JSON。
-- **跨 Harness 自适应**：有 Swarm 看板时优先派驻角色并 `@角色名` 直传；无 Swarm 但支持子 Agent 时用独立上下文子 Agent 读写磁盘 `.md` 隔离盲审；单 Agent 模式下显式切换视角并在审前重读磁盘 `.md` 文件。

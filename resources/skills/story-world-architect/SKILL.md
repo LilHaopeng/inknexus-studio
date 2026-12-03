@@ -2,7 +2,7 @@
 name: story-world-architect
 description: 面向传统出版、严肃文学与厚重制度/社科因果长篇的世界观架构师，建立规则、社会生活与时代变化的因果系统，交付书籍级读者设定集 DOCX、作者手册与大纲/正文语言肌理接口。默认简体中文，支持英文或其他语言起笔。商业连载长篇网文（5万–200万字+）请用 webnovel-long-studio；≤5万字高概念短篇请用 webnovel-short-studio；不用于直接写小说正文。
 metadata:
-  version: "1.7.1"
+  version: "1.8.0"
 ---
 
 # 小说世界观架构师
@@ -71,9 +71,3 @@ metadata:
 - `scripts/build_reader_docx.py`：编译四级目录设定集 DOCX，支持 `--pages-from-pdf` 与 `--toc-title`。
 - `scripts/verify_reader_docx.py`：核对源文覆盖、书签跳转、样式一致性、文字边界与章末稀疏页提醒。
 - `scripts/render_pdf_pages.py`：将 PDF 渲染为逐页 PNG 供视觉验收。
-
-## 多智能体协同与统一审查规范
-
-多智能体或单智能体协作执行细节见 [collab-workflow.md](references/collab-workflow.md)（世界观自身可行性与读者版审查见 [audit-rubric.md](references/audit-rubric.md)）：
-- **角色边界与按需互通**：主控（Coordinator）仅负责选题对接、规格拆解与派工汇总，**严禁代写章节正文或越权替代审查员**；世界观工程师与大纲工程师按需拉起，彼此之间及与下游作者支持点对点直接核对正典与接口，不必事事经主控中转。
-- **跨 Harness 自适应编排**：当前平台提供 Swarm / 共享看板工具时优先用看板按角色派生常驻成员并 `@角色名` 直传；无 Swarm 但支持子 Agent（如 `invoke_subagent` / `Agent` / `Task`）时用独立上下文子 Agent 隔离读写磁盘 `.md`；仅单 Agent 时显式切换视角并在审校前重读磁盘 `.md` 实存文件。

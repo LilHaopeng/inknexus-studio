@@ -4,6 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import json
 import re
 import statistics
@@ -64,6 +70,10 @@ ENDING_PREACHING_RE = re.compile(
     r"强者之路注定|弱肉强食的世界|命运的磨砺|力量才是唯一的真理|成长意味着必须舍弃|命运的齿轮"
 )
 SUBJECTLESS_RANG_RE = re.compile(r"(?:望着|看着|听着|想到|见到)[^。！？；\n]{2,35}让")
+BLOATED_MODIFIER_RE = re.compile(
+    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个)[^，。！？；：“”「」\n]{22,}的[\u4e00-\u9fff]{1,6}"
+    r"|[^，。！？；：“”「」\n]{6,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}的[\u4e00-\u9fff]{1,6}"
+)
 ROLE_ENTITY_RE = re.compile(r"对方|黑衣人|来人|男子|女子|那人|少年|老者|掌柜|管家|侍卫|警官|队长")
 
 # Common Chinese words starting with frequent surnames (prevents false positives in typo-drift scan)
@@ -665,10 +675,13 @@ def check_fanqie_zh_prechecks(
             )
             break
 
-    # 10a. subjectless_run_on & 10b. pronoun_confusion_local
+    # 10a. subjectless_run_on, overlong_comma_chain, bloated_modifier_chain & 10b. pronoun_confusion_local
+    comma_chain_hits = 0
+    modifier_chain_hits = 0
     for line_no, narr in narration_lines:
         for seg in SENTENCE_SPLIT_ZH_RE.split(narr):
             seg_cjk = len(CJK_RE.findall(seg))
+            comma_cnt = seg.count("，") + seg.count(",")
             if seg_cjk > 45 and SUBJECTLESS_RANG_RE.search(seg):
                 issues.append(
                     LintIssue(
@@ -686,9 +699,34 @@ def check_fanqie_zh_prechecks(
                         "subjectless_run_on",
                         line_no,
                         seg.strip()[:65],
-                        f"单句长达 {seg_cjk} 字无句末停顿，易造成阅读憋气或主语飘移；可按动作节点自然断句。",
+                        f"单句长达 {seg_cjk} 字无句末停顿，易造成阅读憋气或主语飘移；可按动作节点自然断句，或用精准成语/短语收束。",
                     )
                 )
+            elif seg_cjk >= 48 and comma_cnt >= 4 and comma_chain_hits < 3:
+                comma_chain_hits += 1
+                issues.append(
+                    LintIssue(
+                        "advisory",
+                        "overlong_comma_chain",
+                        line_no,
+                        seg.strip()[:65],
+                        f"单句旁白达 {seg_cjk} 字且连缀 {comma_cnt} 个逗号，读感偏细碎冗长；可按重心自然落句号，或改用凝练成语/短语表达（有意铺陈可保留）。",
+                    )
+                )
+
+            if modifier_chain_hits < 3:
+                m_mod = BLOATED_MODIFIER_RE.search(seg)
+                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 24:
+                    modifier_chain_hits += 1
+                    issues.append(
+                        LintIssue(
+                            "advisory",
+                            "bloated_modifier_chain",
+                            line_no,
+                            m_mod.group(0)[:65],
+                            "检测到欧化超长前置定语串（单名词前堆叠过多细碎修饰）；建议先落人物/物件再分句描写，或用精准成语一笔带过。",
+                        )
+                    )
 
         narr_cjk = len(CJK_RE.findall(narr))
         if 20 <= narr_cjk <= 120:

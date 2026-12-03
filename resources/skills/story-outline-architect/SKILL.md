@@ -2,7 +2,7 @@
 name: story-outline-architect
 description: 面向传统出版、严肃文学与多线复杂长篇的六层大纲架构师，构建 Story DNA、故事架构、故事弧、剧情段、章纲与按需场景蓝图，维护因果、状态、信息、伏笔与变更追踪并导出带目录的 DOCX。默认简体中文，支持英文或其他语言起笔。商业连载长篇网文（5万–200万字+）请用 webnovel-long-studio；≤5万字高概念短篇请用 webnovel-short-studio；不用于直接写正文。
 metadata:
-  version: "1.7.1"
+  version: "1.8.0"
 ---
 
 # 小说大纲架构师
@@ -88,9 +88,3 @@ python <skill-dir>/scripts/lock_outline.py --root <项目根> --version v1.0 --s
 ```text
 python <skill-dir>/scripts/build_outline_docx.py --root <项目根> --out <项目根>/交付/<书名>_小说大纲_v1.0.docx
 ```
-
-## 多智能体协同与统一审查规范
-
-多智能体或单智能体协作执行细节见 [collab-workflow.md](references/collab-workflow.md)（大纲七视角审计见 [audit-rubric.md](references/audit-rubric.md)）：
-- **角色边界、篇幅核算与点对点直通**：主控（Coordinator）只负责规格对齐与派工汇总，**严禁代写正文或越权代审**；世界观工程师与大纲工程师按需拉起并直接点对点互通。支持「一次写全文」与「自定义写几章验收」，当用户选定“指定章节数”或“指定每章字数”（二选一）时，由总管与大纲工程师依据总目标字数自动核算分配各章篇幅写入细纲。
-- **跨 Harness 自适应编排**：有 Swarm / 共享看板时优先派生常驻角色并 `@角色名` 直传；无 Swarm 但支持子 Agent 时用独立上下文子 Agent 读写磁盘 `.md` 隔离审校；单 Agent 模式下显式切换视角并在审计前强制重读磁盘 `.md` 文件。

@@ -2,7 +2,7 @@
 name: story-prose-writer
 description: 面向传统出版与精品长篇的正文写作工作室，基于已有世界观、故事大纲与写作意图估算篇幅、校准文风声口、撰写或修订章节、核对正典与跨章连续性，并导出纯净 DOCX/TXT。默认简体中文，支持英文或其他语言起笔。商业连载长篇网文（5万–200万字+）请用 webnovel-long-studio；≤5万字高概念短篇请用 webnovel-short-studio；不用于单独设计世界观或大纲。
 metadata:
-  version: "1.5.1"
+  version: "1.6.0"
 ---
 
 # 小说正文写作
@@ -39,10 +39,3 @@ metadata:
    ```text
    python <skill-dir>/scripts/build_prose_docx.py --chapters-dir <正文目录> --out <输出.docx> --out-txt <输出.txt> --title <书名> --preset book
    ```
-
-## 多智能体协同与统一审查规范
-
-多智能体编排与盲审交付统一遵循 [collab-workflow.md](references/collab-workflow.md) 与 [review-standards.md](references/review-standards.md)：
-- **角色隔离与直达审查**：主控（Coordinator）仅负责对接与派工汇总，**严禁代写正文或越权替代审查员**；世界观/大纲工程师按需拉起并与作者点对点互通。支持「一次写全文」与「自定义写几章验收」（指定章数或每章字数二选一自动核算篇幅）。作者成稿写入磁盘 `正文/*.md` 后**直接 `@审查1` 触发审查（免主控中转）**，打回直接 `@作者` 返修；全部 `PASS` 后由主控汇总交付。
-- **七维硬审与磁盘实读**：所有模式（作者自审 `self` / 单独审查 `single` / 高级双审 `advanced`）必须先读磁盘 `.md` 实存文件再审，严格核查逻辑性、病句套话、错字标点、篇幅控制、剧情节奏、文风流畅性与大纲/世界观遵循度，并按标准输出 `PASS` / `REVISE` JSON。
-- **跨 Harness 自适应**：支持 Swarm 看板时优先派驻常驻角色直传；无 Swarm 但支持子 Agent 时用独立上下文子 Agent 隔离盲审；单 Agent 运行时显式切换视角并强制重读磁盘 `.md` 后盲审。

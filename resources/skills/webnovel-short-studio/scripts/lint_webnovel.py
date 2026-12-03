@@ -16,6 +16,11 @@ import json
 import re
 import statistics
 import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -542,13 +547,38 @@ def analyze_file(
         if (not has_dialogue) and CHRONICLE_OPENER_RE.match(para):
             chronicle_openers.append((line_no, para[:18]))
 
-        # Subjectless run-on narration sentences
+        # Subjectless run-on, overlong comma chains & bloated pre-modifiers
         for sent in re.split(r"[。！？；]+", narration):
             s_cjk = len(CJK_RE.findall(sent))
+            comma_cnt = sent.count("，") + sent.count(",")
             if s_cjk > 65:
                 subjectless_hits.append((line_no, sent.strip()[:40] + "..."))
             elif s_cjk > 45 and SUBJECTLESS_RANG_RE.search(sent):
                 subjectless_hits.append((line_no, sent.strip()[:40] + "..."))
+            elif s_cjk >= 48 and comma_cnt >= 4 and sum(1 for a in advisories if a.code == "overlong_comma_chain") < 3:
+                advisories.append(
+                    Advisory(
+                        "overlong_comma_chain",
+                        line_no,
+                        sent.strip()[:44] + "...",
+                        f"单句旁白达 {s_cjk} 字且连缀 {comma_cnt} 个逗号，读感偏细碎冗长；可按重心落句号或改用凝练成语/短语（有意铺陈可保留）。",
+                    )
+                )
+            if sum(1 for a in advisories if a.code == "bloated_modifier_chain") < 3:
+                m_mod = re.search(
+                    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个)[^，。！？；：“”「」\n]{22,}的[\u4e00-\u9fff]{1,6}"
+                    r"|[^，。！？；：“”「」\n]{6,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}的[\u4e00-\u9fff]{1,6}",
+                    sent,
+                )
+                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 24:
+                    advisories.append(
+                        Advisory(
+                            "bloated_modifier_chain",
+                            line_no,
+                            m_mod.group(0)[:48] + "...",
+                            "检测到欧化超长前置定语串（单名词前堆叠过多细碎修饰）；建议先落人物/物件再分句补细节，或用精准成语一笔带过。",
+                        )
+                    )
 
         # Local single-paragraph pronoun confusion (replaces noisy global pronoun density)
         if p_cjk <= 120 and narration.strip():

@@ -9,6 +9,12 @@ on story decisions rather than bookkeeping errors.
 from __future__ import annotations
 
 import argparse
+import sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import json
 import re
 from dataclasses import asdict, dataclass
@@ -24,18 +30,20 @@ WORLD_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:RULE|INST|FAC|HIST|CON|SEED|WS|REG|CHAR|WLOOP)-\d{3}(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
-WORLD_SOURCE_ID = r"(?:RULE|INST|FAC|HIST|CON|SEED|REG|CHAR|LOOP)-\d{3}"
-WORLD_HEADING_DEF_RE = re.compile(
-    rf"^ {{0,3}}#{{2,6}}[ \t]+(?:\*\*|`)?({WORLD_SOURCE_ID})(?![\w-])(?:\*\*|`)?(?:[ \t：:]|$)",
-    re.IGNORECASE,
-)
-WS_TABLE_DEF_RE = re.compile(
-    r"^\s*\|[ \t]*(?:\*\*|`)?(WS-\d{3})(?:\*\*|`)?[ \t]*\|",
-    re.IGNORECASE,
-)
-WS_HEADING_DEF_RE = re.compile(
-    r"^ {0,3}#{2,6}[ \t]+(?:\*\*|`)?(WS-\d{3})(?![\w-])(?:\*\*|`)?(?:[ \t：:]|$)",
-    re.IGNORECASE,
+WORLD_SOURCE_ID = r"(?:RULE|INST|FAC|HIST|CON|SEED|WS|REG|CHAR|LOOP)-\d{3}"
+WORLD_DEFINITION_RES = (
+    re.compile(
+        rf"^ {{0,3}}#{{1,6}}[ \t]+(?:\*\*|`)?({WORLD_SOURCE_ID})(?![\w-])(?:\*\*|`)?(?:[ \t：:]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"^\s*(?:[-+*]|\d+[.)])[ \t]+(?:\*\*|`)?({WORLD_SOURCE_ID})(?![\w-])(?:\*\*|`)?[ \t]*[：:]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"^\s*\|[ \t]*(?:\*\*|`)?({WORLD_SOURCE_ID})(?:\*\*|`)?[ \t]*\|",
+        re.IGNORECASE,
+    ),
 )
 BARE_LOOP_RE = re.compile(r"(?<![A-Za-z0-9_])LOOP-\d{3}(?![A-Za-z0-9_-])", re.IGNORECASE)
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -200,18 +208,15 @@ def check_chapter_equivalents(
 
 
 def defined_world_ids(path: Path, text: str) -> set[str]:
-    """Match canonical ## ID headings aligned with story-world-architect, plus WS-NNN in 14_当前世界状态.md."""
+    """An ID leads a heading (#..######), a colon-delimited list definition, or a table cell."""
+    _ = path
     result: set[str] = set()
-    is_state_file = path.name == "14_当前世界状态.md"
     for _, line in canonical_lines(text):
-        match = WORLD_HEADING_DEF_RE.match(line)
-        if match:
-            result.add(match.group(1).upper())
-            continue
-        if is_state_file:
-            ws_match = WS_TABLE_DEF_RE.match(line) or WS_HEADING_DEF_RE.match(line)
-            if ws_match:
-                result.add(ws_match.group(1).upper())
+        for pattern in WORLD_DEFINITION_RES:
+            match = pattern.match(line)
+            if match:
+                result.add(match.group(1).upper())
+                break
     return result
 
 

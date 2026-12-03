@@ -2,7 +2,7 @@
 name: ai-drama-script-studio
 description: 专攻 AI 短剧、AI 漫剧与沙雕短剧的一体化编剧与改编工作室。支持「从零独立原创完整剧本」与「基于短篇/商业长篇/传统出版长篇小说或大纲改编剧本」双入口（兼容 `webnovel-short-studio`、`webnovel-long-studio` 与长篇三件套）；开写前强制执行节奏与逻辑 5 问预匹配，内置三大剧种模板——MiniMax-H3 仿真人 AI 短剧（ai-drama）、高奇观多季 AI 漫剧（comic-drama）、高频反转沙雕短剧（shadiao）。涵盖控算力资产表、黄金前3集与单集秒级卡点纲、视听分集剧本、按需分镜表、视听体检与纯净 DOCX/TXT 导出。默认简体中文。不用于纯文字小说正文撰写。
 metadata:
-  version: "1.4.1"
+  version: "1.5.0"
 ---
 
 # AI 短剧与沙雕短剧编剧工作室
@@ -64,10 +64,3 @@ python <skill-dir>/scripts/lint_script.py --dir <项目根>/剧本 --genre <ai-d
 ```text
 python <skill-dir>/scripts/export_drama.py --root <项目根> --out-docx <交付>/<剧名>_剧本.docx --out-txt <交付>/<剧名>_纯文本.txt --title <剧名> --format <production|clean-script>
 ```
-
-## 多智能体协同与统一审查规范
-
-多智能体编排与审片闭环统一遵循 [collab-workflow.md](references/collab-workflow.md) 与 [review-standards.md](references/review-standards.md)：
-- **角色隔离与直达审查**：主控（Coordinator）仅负责剧种规格对齐与派工汇总，**严禁代写分集剧本或越权替代审查员**；世界观/分集大纲工程师按需拉起并与编剧点对点互通。支持「一次写全季/全本」与「自定义写几集验收」（指定集数或每集字数/时长二选一自动核算篇幅）。编剧将 `剧本/*.md` 落盘后**直接 `@审查1` 触发审查（免主控中转）**，打回直接 `@作者` 返修，全部 `PASS` 后交主控汇总交付。
-- **七维硬审与磁盘实读**：作者自审（`self`）、单独审查（`single`）与高级双审（`advanced`）必须先读磁盘 `00_季播总案与资产表.md`、`01_分集卡点纲.md` 与 `剧本/*.md`，严查因果逻辑、不可拍心理腔/病句、错字与资产 ID 规范、时长/字数与集数分配、秒级卡点节奏、口型对白嘴感与资产上限遵循度，输出 `PASS` / `REVISE` JSON。
-- **跨 Harness 自适应**：有 Swarm 看板时优先派驻角色 `@角色名` 直传；无 Swarm 但支持子 Agent 时用独立上下文子 Agent 读写磁盘 `.md` 隔离盲审；单 Agent 模式下显式切换视角并在审片前重读磁盘 `.md` 文件。
