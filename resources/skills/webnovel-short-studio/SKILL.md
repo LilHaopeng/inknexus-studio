@@ -14,7 +14,7 @@ metadata:
 ## 核心原则：硬骨架，松表达，活人感
 
 - **硬骨架**：锁反常识脑洞、清晰规则边界、人物反差与现实动机（反派讲逻辑、配角不工具化）、脉冲式现场戏眼，禁前大半篇纯筹备与冲突秒杀断档。
-- **松表达**：锚定手机滑读体感、单篇原声切片与场景/动作写活技法；强情绪赛道留真实痛觉与生活体感，戒公文说明书腔，不设单段硬字数笼子。
+- **松表达**：锚定手机滑读体感、单篇原声切片、善用精准成语与干净短中句（普通动作凝练带过、仅戏眼放慢，戒细碎多逗号长句与欧化长定语）；强情绪赛道留真实痛觉与生活体感，戒公文说明书腔，不设单段硬字数笼子。
 - **双轨体检**：`lint_webnovel.py` 仅作分布与番茄投稿前诊断镜子（纯 `ADVISORY`）；**平台上传字数/标题硬限默认关闭，仅在用户明确要求核查时启用**；写后须叠加 B 轨感染力审读。
 
 ## 语言、闸门与阶段路由
@@ -29,7 +29,7 @@ metadata:
 | `beat` | 拆解全篇节奏与爽点 | 排 `flash` / `microdrama` 节拍表、锁章名体制、过 6 项快检 | [concept-and-beats.md](references/concept-and-beats.md)、[naming-and-titling.md](references/naming-and-titling.md) |
 | `voice` | 开写前定调防撞声口 | 开篇试写 300–500 字校准语感，固化 200–300 字原声切片 | [mobile-prose-and-voice.md](references/mobile-prose-and-voice.md)、[emotion-and-tension.md](references/emotion-and-tension.md) |
 | `draft` | 正式撰写或续写正文 | 读设定卡、声口切片与状态卡，写手机网感纯净正文 | [mobile-prose-and-voice.md](references/mobile-prose-and-voice.md)、[emotion-and-tension.md](references/emotion-and-tension.md)、[naming-and-titling.md](references/naming-and-titling.md) |
-| `check` | 网感、排版、感染力体检 | 跑 `lint_webnovel.py` + 反向查错 + B 轨编辑审读精修 | [artifact-and-audit.md](references/artifact-and-audit.md)、[emotion-and-tension.md](references/emotion-and-tension.md)、[naming-and-titling.md](references/naming-and-titling.md) |
+| `check` | 网感、排版、感染力体检 | 跑 `lint_webnovel.py` + 反向查错 + B 轨编辑审读精修（按需启用多模式审校） | [artifact-and-audit.md](references/artifact-and-audit.md)、[review-standards.md](references/review-standards.md)（按需）、[emotion-and-tension.md](references/emotion-and-tension.md)、[naming-and-titling.md](references/naming-and-titling.md) |
 | `export` | 定稿交付或平台投稿 | 定书名导语、竖扫章名、导出 DOCX/TXT 及投稿建书清单 | [artifact-and-audit.md](references/artifact-and-audit.md)、[naming-and-titling.md](references/naming-and-titling.md)、[platform-submission-tags.md](references/platform-submission-tags.md) |
 
 ## 上游对接（可选）

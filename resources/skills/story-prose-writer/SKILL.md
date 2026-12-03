@@ -27,13 +27,13 @@ metadata:
 | `estimate` | 盘点已有细纲、评估单章/全书篇幅与扩缩结构 | [word-count-and-scaling.md](references/word-count-and-scaling.md)、`scripts/estimate_word_count.py` |
 | `audition` | 选定/解构流派、500–800 字试写、固化原声切片与命名体制 | [style-and-anti-ai.md](references/style-and-anti-ai.md)、[naming-and-titling.md](references/naming-and-titling.md)、`scripts/init_prose_project.py` |
 | `draft` | 按需装配上下文、大纲消融、逐章成稿与台账回写 | [long-form-execution.md](references/long-form-execution.md)、[style-and-anti-ai.md](references/style-and-anti-ai.md)、[artifact-contract.md](references/artifact-contract.md) |
-| `revise` / `audit` | 六维审校、反向通读终审、体检镜子复核与状态回写 | [audit-and-continuity.md](references/audit-and-continuity.md)、`scripts/lint_prose.py` |
+| `revise` / `audit` | 六维审校、反向通读终审、体检镜子复核与状态回写 | [audit-and-continuity.md](references/audit-and-continuity.md)、[review-standards.md](references/review-standards.md)（按需三模式审校）、`scripts/lint_prose.py` |
 | `deliver` | 纯净 DOCX（`book`/`screen`）与可选 TXT 导出 | [audit-and-continuity.md](references/audit-and-continuity.md)、`scripts/build_prose_docx.py` |
 
 ## 核心执行铁律
 
 1. **只读盘点与正典守恒**：动笔前识别项目现有的世界观、章纲、台账与已写正文；遵守 `RULE/INST/FAC/HIST` 边界，优先调用世界观接口的「语言与日常肌理切片」，遇设定冲突先列证据与方案请用户确认。
-2. **大纲消融与场景鲜活**：将章纲 `Goal / Choice / Cost` 融进场景交锋、动作四法与日常肌理，不背诵大纲字段，不借土著角色内心写制度说明书；快节奏交锋最多连 2–3 句裸接，随后穿插动作/神态/场景锚点（短信/弹幕/群议除外）。
+2. **大纲消融与场景鲜活**：将章纲 `Goal / Choice / Cost` 融进场景交锋、日常肌理与按需动作描写（普通动作凝练带过、仅戏眼放慢；大方使用精准成语，戒细碎多逗号长句与欧化长定语），不背诵大纲字段，不借土著角色内心写制度说明书；快节奏交锋最多连 2–3 句裸接，随后穿插动作/神态/场景锚点（短信/弹幕/群议除外）。
 3. **纯净成稿与客观体检**：章节 `.md` 只保留章标题与纯净小说正文，零内部编号与占位符。草稿完成后运行 `lint_prose.py`（支持 `--file` / `--dir`、`--profile standard|fast|literary`、`--char-card` / `--names` 人名漂移核查）做客观复核，并执行反向通读终审，随后回写 `追踪/章节交接.md` 与相关台账。
 4. **排版与发布导出**：
    ```text

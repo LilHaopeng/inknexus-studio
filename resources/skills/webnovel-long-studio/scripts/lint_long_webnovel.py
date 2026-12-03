@@ -80,9 +80,18 @@ ENDING_PREACHING_RE = re.compile(
     r"成长(?:则)?意味着必须舍弃|命运的齿轮|只有踏过无数尸骨|这或许就是人生|这便是世间的残酷"
 )
 
-# Subjectless run-on & local pronoun ambiguity
+# Subjectless run-on, bloated pre-modifier, opening tension & local pronoun ambiguity
 SUBJECTLESS_RANG_RE = re.compile(
     r"(?:望着|看着|听着|想着|随着|通过|经过)[^。！？；]{6,}让[^。！？；]{3,}"
+)
+BLOATED_MODIFIER_RE = re.compile(
+    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个|穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着)[^，。！？；：“”「」\n]{20,}的[\u4e00-\u9fff]{1,6}"
+    r"|[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{3,}的[\u4e00-\u9fff]{1,6}"
+    r"|(?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着)[^，。！？；：“”「」\n]{2,16}(?:[，、](?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着|满脸|一身|浑身)[^，。！？；：“”「」\n]{2,16}){1,3}的[\u4e00-\u9fff]{1,6}"
+)
+OPENING_TENSION_RE = re.compile(
+    r"[！？!?]|摔[碎烂倒在出]|砸[碎烂向在]|扇[了巴耳]|甩开|扯[断下住开]|撕[碎裂毁]|踹[开倒翻]|推[倒开翻搡]|拔[剑刀枪]|劈[下向来]|"
+    r"鲜血|流血|血迹|死亡|死了|杀[人了死意]|跪[下在地]|退婚|休书|辞职|倒计时|规则|系统|绑定|遗书|警报|尸体|欠债|退学|解约|赔偿|刀锋|枪声|爆炸|举报|开除|抄家|贬谪|追杀|悬赏"
 )
 PRONOUN_HE_RE = re.compile(r"(?<![其吉他无利排])他(?:们|的)?(?![人乡国日处方])")
 PRONOUN_SHE_RE = re.compile(r"(?<![其吉他无利排])她(?:们|的)?(?![人乡国日处方])")
@@ -99,7 +108,7 @@ NARRATION_DEFECTS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "ai_not_only_but_also",
-        re.compile(r"这?不仅仅[是是一场次][^，。！？；\n]{1,30}[，,]?\s*更[是是一场次]"),
+        re.compile(r"这?不仅仅(?:是(?:一场|一次|一个)?|只是|在于)[^，。！？；\n]{1,30}[，,]?\s*更(?:是(?:一场|一次|一个)?|在于)"),
         "汇报拔高腔「这不仅仅是……更是……」，建议用具体筹码或后果说话。",
     ),
     (
@@ -699,12 +708,8 @@ def analyze_file(
                         )
                     )
                 if sum(1 for a in advisories if a.code == "bloated_modifier_chain") < 3:
-                    m_mod = re.search(
-                        r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个)[^，。！？；：“”「」\n]{22,}的[\u4e00-\u9fff]{1,6}"
-                        r"|[^，。！？；：“”「」\n]{6,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}的[\u4e00-\u9fff]{1,6}",
-                        sent,
-                    )
-                    if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 24:
+                    m_mod = BLOATED_MODIFIER_RE.search(sent)
+                    if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 18:
                         advisories.append(
                             Advisory(
                                 "bloated_modifier_chain",
@@ -743,15 +748,14 @@ def analyze_file(
                         )
                     )
 
-            # 9. Unambiguous LLM autopilot defects outside dialogue
+            # 9. Unambiguous LLM autopilot defects & global industrial clichés (narration only; preserve character dialogue)
             for code, pattern, msg in NARRATION_DEFECTS:
                 for m in pattern.finditer(narration):
                     advisories.append(Advisory(code, line_no, m.group(0), msg))
 
-        # 10. Global industrial clichés
-        for code, pattern, msg in GLOBAL_CLICHES:
-            for m in pattern.finditer(para):
-                advisories.append(Advisory(code, line_no, m.group(0), msg))
+            for code, pattern, msg in GLOBAL_CLICHES:
+                for m in pattern.finditer(narration):
+                    advisories.append(Advisory(code, line_no, m.group(0), msg))
 
     # --- Chapter-level & multi-paragraph structural checks ---
 
@@ -1126,23 +1130,28 @@ def analyze_file(
                         )
                     )
             open_chunks: list[str] = []
+            open_lens: list[int] = []
             open_cjk = 0
             open_has_dialogue = False
             for _, _, p_cjk, has_dialogue, _, _, para, _ in para_records:
                 open_chunks.append(para)
+                open_lens.append(p_cjk)
                 open_cjk += p_cjk
                 if has_dialogue:
                     open_has_dialogue = True
                 if open_cjk >= 300:
                     break
             open_text = "\n".join(open_chunks)
-            if open_cjk >= 260 and (not open_has_dialogue) and (not re.search(r"[！？!?]", open_text)):
+            open_median = statistics.median(open_lens) if open_lens else 0.0
+            has_punchy_lines = len(open_lens) >= 3 and open_median <= 48.0
+            has_tension_cue = bool(OPENING_TENSION_RE.search(open_text))
+            if open_cjk >= 260 and (not open_has_dialogue) and (not has_punchy_lines) and (not has_tension_cue):
                 advisories.append(
                     Advisory(
                         "opening_300_exposition_wall",
                         para_records[0][1],
-                        f"第 1 章前 {open_cjk} 字既无角色对白也无强张力情绪标点",
-                        "黄金三章首章前 300 字偏平，请核对是否及时立住困局、金手指线索或当下冲突。",
+                        f"第 1 章前 {open_cjk} 字为平铺长说明（中位段长 {open_median:.0f} 字，无对白且无明显冲突/危机动作）",
+                        "黄金三章首章前 300 字偏平，请核对是否及时立住困局、金手指线索或当下冲突（无需硬塞感叹号）。",
                     )
                 )
         early_cast = estimate_distinct_early_cast(body_lines, known_names)

@@ -67,12 +67,12 @@ python <skill-dir>/scripts/lint_webnovel.py --dir <正文目录> --platform qima
 | `dash_overuse` | 全章 `——` ≥6 处且密度 ≥2.5/千字，或单段 ≥3 处 | 破折号泛滥导致文风断裂或翻译腔 |
 | `punctuation_typography_hygiene` | 中文句内混入英文标点 `, . ? ! : ;`、装饰符号（`△★♥♛√`）或中文句中误插空格 | 番茄发稿前基础排版卫生硬伤 |
 | `broken_line_wrap` / `broken_chapter_cut` | ≥2 段以逗号/顿号结尾强行换行；或章末最后一段未以完整句末标点收束 | 番茄「乱分行」「乱分章」或文本截断 |
-| `rigid_connector_variants` | 旁白反复出现 ≥2 处 `不是……是……` / `是……是……`（`first_person` 下 `不是……而是` 亦 ≥2 处才报） | 句式过度工整显 AI 文风呆板 |
+| `rigid_connector_variants` / `ai_contrast_not_but` | 旁白反复出现 ≥2 处 `不是……是……` / `是……是……` / `不是……而是……` | 句式过度工整显 AI 文风呆板 |
 | `parallel_short_sentences` | 连续 ≥3 句/段非对白共享相同 ≥3 字起句前缀（面板/弹幕/规则条目豁免） | 机械同构短句排比 |
 | `chronicle_filler_openers` | 单章 ≥3 段非对白以 `接着/然后/后来/随后/最后` 开头 | 流水账过渡词堆砌 |
 | `structured_spec_list_dump` | 非 `rules` 模式下连续 ≥5 行短 `键：值` 罗列（系统面板/任务弹窗豁免） | 大段图纸/参数说明书式罗列，应拆进动作观察 |
 | `opening_weather_cliche` / `ending_empty_preaching` | 章首前 2 段出现天气/晨起模板；或章尾 4 段旁白出现空泛哲理拔高 | 模板化开篇与无意义上帝视角升华 |
-| `subjectless_run_on` / `pronoun_confusion_local` | >45 字 `望着/看着…让…` 或 >65 字无断句旁白；单段 ≤120 字内多人交锋高频连用 4–5 个“他/她” | 病句缺主语与局部代词指代混乱 |
+| `subjectless_run_on` / `overlong_comma_chain` / `bloated_modifier_chain` / `pronoun_confusion_local` | >45 字 `望着/看着…让…` 或 >65 字无断句旁白；≥48 字且 ≥4 逗号细碎长句；欧化超长前置定语串；单段 ≤120 字内多人交锋高频连用 4–5 个“他/她” | 病句缺主语、细碎冗长句与局部代词指代混乱 |
 | `character_name_typo_drift` | 传入 `--names` 或 `--char-card` 时，检出同姓一字之差低频误写（如 `林枫`→`林风`） | 番茄发稿前人名忽对忽错硬伤 |
 | `mixed_quote_styles` / `zhihu_quote_style_mismatch` | 混用 `“”` 与 `「」`/`『』`；或 `--platform zhihu` 下仍使用 `“”` | 全篇引号体例不统一 |
 | `bureaucratic_jargon_density` | 密集出现 ≥10 字正式公文书名号（以声明/协议/裁定/回执等结尾）或高频程序官话 | 滑向法务办件说明书腔，吸干情绪感染力 |

@@ -66,7 +66,8 @@ SPEC_KV_LINE_RE = re.compile(r"^[^：“”「」『』\n]{1,10}[：:]\s*\S+")
 # Typography & Fanqie precheck patterns
 URL_RE = re.compile(r"https?://\S+")
 ASCII_PUNCT_NEAR_CJK_RE = re.compile(
-    r"[\u4e00-\u9fff][,\.?!:;]|(?<![A-Za-z0-9])[,\.?!:;][\u4e00-\u9fff]"
+    r"[\u4e00-\u9fff][,?!;:]|[,?!;:][\u4e00-\u9fff]|"
+    r"[\u4e00-\u9fff]\.(?!\d)|(?<![\dA-Za-z])\.(?=[\u4e00-\u9fff])"
 )
 DECORATIVE_SYM_RE = re.compile(r"[△★☆♥♡♛♚√✔✕✖●○◆◇■□▲▼►◄※✦✧]")
 ERRATIC_CJK_SPACE_RE = re.compile(r"[\u4e00-\u9fff][ \t]+[\u4e00-\u9fff]")
@@ -79,6 +80,11 @@ ENDING_PREACHING_RE = re.compile(
     r"强者之路注定|弱肉强食的世界|命运的磨砺|力量才是唯一的真理|成长意味着必须舍弃|命运的齿轮|这才是真正的强者|世界从来都是如此残酷"
 )
 SUBJECTLESS_RANG_RE = re.compile(r"(?:望着|看着|听着|想到|面对)[^。！？；\n]{4,35}让")
+BLOATED_MODIFIER_RE = re.compile(
+    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个|穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着)[^，。！？；：“”「」\n]{20,}的[\u4e00-\u9fff]{1,6}"
+    r"|[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{3,}的[\u4e00-\u9fff]{1,6}"
+    r"|(?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着)[^，。！？；：“”「」\n]{2,16}(?:[，、](?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着|满脸|一身|浑身)[^，。！？；：“”「」\n]{2,16}){1,3}的[\u4e00-\u9fff]{1,6}"
+)
 PRONOUN_RE = re.compile(r"(?<![其吉他无利排])[他她](?:们|的)?(?![人乡国日处])")
 ACTOR_CUE_RE = re.compile(
     r"对方|黑衣人|男人|女人|那人|少年|老者|对手|前任|丈夫|妻子|婆婆|闺蜜|主管|老板|经理|医生|律师|两人|二人"
@@ -101,7 +107,7 @@ NARRATION_DEFECTS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "ai_not_only_but_also",
-        re.compile(r"这?不仅仅[是是一场次][^，。！？；\n]{1,30}[，,]?\s*更[是是一场次]"),
+        re.compile(r"这?不仅仅(?:是(?:一场|一次|一个)?|只是|在于)[^，。！？；\n]{1,30}[，,]?\s*更(?:是(?:一场|一次|一个)?|在于)"),
         "汇报拔高腔「这不仅仅是……更是……」，建议删除旁白拔高，用赌注或结果说话。",
     ),
     (
@@ -565,12 +571,8 @@ def analyze_file(
                     )
                 )
             if sum(1 for a in advisories if a.code == "bloated_modifier_chain") < 3:
-                m_mod = re.search(
-                    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个)[^，。！？；：“”「」\n]{22,}的[\u4e00-\u9fff]{1,6}"
-                    r"|[^，。！？；：“”「」\n]{6,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}的[\u4e00-\u9fff]{1,6}",
-                    sent,
-                )
-                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 24:
+                m_mod = BLOATED_MODIFIER_RE.search(sent)
+                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 18:
                     advisories.append(
                         Advisory(
                             "bloated_modifier_chain",
@@ -591,15 +593,15 @@ def analyze_file(
             if (max_same >= 4 and (distinct_known_here >= 2 or has_actor_cue)) or max_same >= 5:
                 pronoun_confusion_hits.append((line_no, para[:42] + ("..." if len(para) > 42 else "")))
 
-    # Emit ai_contrast_not_but (lenient in first_person: only when >=2 times in one chapter)
-    if (narrative != "first_person" and not_but_hits) or (narrative == "first_person" and len(not_but_hits) >= 2):
+    # Emit ai_contrast_not_but only when repeated >=2 times in one chapter (allows occasional natural Chinese use)
+    if len(not_but_hits) >= 2:
         for ln, ex in not_but_hits:
             advisories.append(
                 Advisory(
                     "ai_contrast_not_but",
                     ln,
                     ex,
-                    "旁白二元说教句式「不是……而是……」，建议删去否定前半句直接写事实。",
+                    "旁白多次出现二元说教句式「不是……而是……」，建议多数删去否定前半句直接写事实。",
                 )
             )
 

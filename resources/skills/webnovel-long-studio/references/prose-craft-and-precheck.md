@@ -62,7 +62,7 @@ python <skill-dir>/scripts/lint_long_webnovel.py --file <章节> --platform fanq
 覆盖全量番茄 2026-11 排雷信号：
 - **排版硬伤**：`bare_dialogue_stack`、`staircase_micro_paras`、`dash_overuse`、`punctuation_typography_hygiene`、`broken_line_wrap`、`broken_chapter_cut`、`mixed_quote_styles`；
 - **文风呆板**：`rigid_connector_variants`、`parallel_short_sentences`、`chronicle_filler_openers`、`structured_spec_list_dump`、`opening_weather_cliche`、`ending_empty_preaching` 及 LLM 废料；
-- **文字与长篇专项**：`subjectless_run_on`、`pronoun_confusion_local`、`character_name_typo_drift`（人名漂移）、`heavy_paragraph_distribution` / `paragraph_too_long`（>180字）/ `narration_wall_streak` / `long_speech_monologue` / `choppy_telegraph_uniformity`；`--golden3` 增查首章前 300 字墙与人名轰炸；`--dir` 增查章号缺漏与文件名/标题错位。
+- **文字与长篇专项**：`subjectless_run_on`、`overlong_comma_chain`（细碎多逗号长句）、`bloated_modifier_chain`（欧化长定语）、`pronoun_confusion_local`、`character_name_typo_drift`（人名漂移）、`heavy_paragraph_distribution` / `paragraph_too_long`（>180字）/ `narration_wall_streak` / `long_speech_monologue` / `choppy_telegraph_uniformity`；`--golden3` 增查首章前 300 字墙与人名轰炸；`--dir` 增查章号缺漏与文件名/标题错位。
 
 ### B 轨：人感四步审读 + 「反向通读」
 1. **新进展**：本章是否至少完成「信息新增 / 关系变化 / 冲突升级 / 目标接近或风险加深」之一？

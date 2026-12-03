@@ -71,8 +71,9 @@ ENDING_PREACHING_RE = re.compile(
 )
 SUBJECTLESS_RANG_RE = re.compile(r"(?:望着|看着|听着|想到|见到)[^。！？；\n]{2,35}让")
 BLOATED_MODIFIER_RE = re.compile(
-    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个)[^，。！？；：“”「」\n]{22,}的[\u4e00-\u9fff]{1,6}"
-    r"|[^，。！？；：“”「」\n]{6,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}的[\u4e00-\u9fff]{1,6}"
+    r"(?:一个|一位|那个|那位|一名|那张|那件|那只|这名|这个|穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着)[^，。！？；：“”「」\n]{20,}的[\u4e00-\u9fff]{1,6}"
+    r"|[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{4,}、[^，。！？；：“”「」\n]{3,}的[\u4e00-\u9fff]{1,6}"
+    r"|(?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着)[^，。！？；：“”「」\n]{2,16}(?:[，、](?:穿着|戴着|披着|拎着|提着|握着|拿着|挽着|背着|留着|蓄着|满脸|一身|浑身)[^，。！？；：“”「」\n]{2,16}){1,3}的[\u4e00-\u9fff]{1,6}"
 )
 ROLE_ENTITY_RE = re.compile(r"对方|黑衣人|来人|男子|女子|那人|少年|老者|掌柜|管家|侍卫|警官|队长")
 
@@ -124,7 +125,7 @@ FORBIDDEN_PATTERNS_ZH: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "ai_not_only_but_also",
-        re.compile(r"这?不仅仅(?:是(?:一场|一次|一个)?|只是)[^，。！？；\n]{1,30}[，,]?\s*更(?:是(?:一场|一次|一个)?|在于)"),
+        re.compile(r"这?不仅仅(?:是(?:一场|一次|一个)?|只是|在于)[^，。！？；\n]{1,30}[，,]?\s*更(?:是(?:一场|一次|一个)?|在于)"),
         "拔高汇报腔「这不仅仅是……更是……」，建议删除旁白拔高，用代价或后果体现分量。",
     ),
     (
@@ -716,7 +717,7 @@ def check_fanqie_zh_prechecks(
 
             if modifier_chain_hits < 3:
                 m_mod = BLOATED_MODIFIER_RE.search(seg)
-                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 24:
+                if m_mod and len(CJK_RE.findall(m_mod.group(0))) >= 18:
                     modifier_chain_hits += 1
                     issues.append(
                         LintIssue(

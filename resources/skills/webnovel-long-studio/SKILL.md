@@ -22,7 +22,7 @@ metadata:
 - **强人设稳标签**：主角先定优缺点与内在动机，守住核心人设底色；反派讲自洽逻辑、沉没成本与局部正确性；配角有独立目标与**不经主角的隐秘联系**。
 - **阶段滚动细纲**：用 **5–10 章阶段细纲**替代 500 章假大纲（阶段大目标 → 3–9 小任务 → 逐章四要素 → 进下阶段前三问），新副本强制轮换核心冲突内核。
 - **四表防崩文**：写前查、写后更四张活表；每 10–20 万字做一次「错题本」复盘，采取**前向自然填坑纠偏**，不回头大修导致卡文。
-- **活人感与投稿零硬伤**：兼顾手机竖屏呼吸感、场景五感穿插、二次动作与生活体感；发稿前执行 **A 轨 `lint_long_webnovel.py` + B 轨人感审读与「反向通读」**。
+- **活人感与投稿零硬伤**：兼顾手机竖屏呼吸感、善用精准成语与干净短中句（普动凝练带过、仅戏眼按需放慢，戒细碎多逗号长句与欧化长定语）及生活体感；发稿前执行 **A 轨 `lint_long_webnovel.py` + B 轨人感审读与「反向通读」**（需多模式正式盲审时按需读取 [review-standards.md](references/review-standards.md)）。
 
 ## 灵活阶段路由
 
@@ -34,8 +34,8 @@ metadata:
 | `cast` | 搭建核心角色群与关系 | 建主角三级卡与五步弧、8 项反派卡、8 项反工具人配角卡、四大冲突网与去 AI 味命名 | [characters-and-conflicts.md](references/characters-and-conflicts.md)、[naming-and-titling.md](references/naming-and-titling.md) |
 | `golden3` | 开篇试写与声口定调 | 按黄金三章节奏写第 1–3 章，截取 200–300 字原声切片写入 `00` 卡，跑 `--golden3` 体检 | [pacing-and-anti-collapse.md](references/pacing-and-anti-collapse.md)、[prose-craft-and-precheck.md](references/prose-craft-and-precheck.md) |
 | `stage` | 规划 5–10 章或新副本 | 五步法拆子任务并逐章钉死四要素，核对副本冲突轮换与下阶段三问 | [pacing-and-anti-collapse.md](references/pacing-and-anti-collapse.md)、[naming-and-titling.md](references/naming-and-titling.md) |
-| `draft` | 正式连载单章/批量撰写 | 写前查四表对齐状态与原声切片；按场景三法、动作四法写纯净正文；写后 5 行更表 | [prose-craft-and-precheck.md](references/prose-craft-and-precheck.md)、[characters-and-conflicts.md](references/characters-and-conflicts.md) |
-| `check` | 投稿前必查双轨体检 | 运行 `lint_long_webnovel.py`（配 `--char-card`）+ B 轨人感审读与「反向通读」精修 | [prose-craft-and-precheck.md](references/prose-craft-and-precheck.md)、[naming-and-titling.md](references/naming-and-titling.md) |
+| `draft` | 正式连载单章/批量撰写 | 写前查四表对齐状态与原声切片；兼顾场景融动、精准成语与戏眼按需动作写纯净正文（普动凝练、戒细碎长句）；写后 5 行更表 | [prose-craft-and-precheck.md](references/prose-craft-and-precheck.md)、[characters-and-conflicts.md](references/characters-and-conflicts.md) |
+| `check` | 投稿前必查双轨体检 | 运行 `lint_long_webnovel.py`（配 `--char-card`）+ B 轨人感审读与「反向通读」精修（按需启用多模式审校） | [prose-craft-and-precheck.md](references/prose-craft-and-precheck.md)、[review-standards.md](references/review-standards.md)（按需）、[naming-and-titling.md](references/naming-and-titling.md) |
 | `arc-review` | 每 10–20 万字防崩文复盘 | 3 问复盘 + 对照四表查战力/物价/人设/时间线/伏笔，写错题本并规划前向填坑 | [pacing-and-anti-collapse.md](references/pacing-and-anti-collapse.md)、[world-and-progression.md](references/world-and-progression.md) |
 | `export` | 打包审稿包/首秀包/全卷 | 竖扫章名序号；运行 `export_long.py` 输出 DOCX/TXT；生成原词《投稿建书填表清单》 | [platform-submission-tags.md](references/platform-submission-tags.md)、[naming-and-titling.md](references/naming-and-titling.md) |
 
