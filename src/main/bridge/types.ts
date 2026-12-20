@@ -36,6 +36,7 @@ export interface AgentExecutionRequest {
 }
 
 export interface AgentExecutionResult {
+  finishReason?: string
   fullText: string
   thinkingText: string
   sessionId?: string

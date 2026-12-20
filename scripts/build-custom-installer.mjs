@@ -58,15 +58,19 @@ for (const nsi of [UNINST_NSI_PATH, NSI_PATH]) {
 }
 
 const makensis = findMakensis()
+if (!/^\d+\.\d+\.\d+$/.test(PKG.version)) {
+  throw new Error(`Windows installer requires a numeric major.minor.patch version, received ${PKG.version}`)
+}
+const versionDefine = `/DAPP_VERSION=${PKG.version}`
 console.log(`Building root uninstaller (uninstall.exe) using: ${makensis}`)
-execFileSync(makensis, ['/V2', UNINST_NSI_PATH], { cwd: path.dirname(UNINST_NSI_PATH), stdio: 'inherit' })
+execFileSync(makensis, ['/V2', versionDefine, UNINST_NSI_PATH], { cwd: path.dirname(UNINST_NSI_PATH), stdio: 'inherit' })
 if (!fs.existsSync(UNINST_OUT_EXE)) {
   console.error(`Expected root uninstaller not found: ${UNINST_OUT_EXE}`)
   process.exit(1)
 }
 
 console.log(`Building custom Aurora installer using: ${makensis}`)
-execFileSync(makensis, ['/V2', NSI_PATH], { cwd: path.dirname(NSI_PATH), stdio: 'inherit' })
+execFileSync(makensis, ['/V2', versionDefine, NSI_PATH], { cwd: path.dirname(NSI_PATH), stdio: 'inherit' })
 
 if (!fs.existsSync(OUT_EXE)) {
   console.error(`Expected installer output not found: ${OUT_EXE}`)

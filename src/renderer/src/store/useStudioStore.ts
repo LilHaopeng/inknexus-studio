@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { APP_VERSION } from '@shared/app-version'
 import type {
   ActiveWorkEntry,
   AgentBackendInfo,
@@ -87,7 +88,10 @@ export interface PendingShelfLaunch {
   projectRoots?: string[]
 }
 
-interface OpenDocTab {
+export interface OpenDocTab {
+  projectId?: string
+  revision?: number
+  reloadNumber?: number
   relPath: string
   name: string
   content: string
@@ -104,6 +108,7 @@ interface StudioState {
   assets: AssetNode[]
   canonLocks: string[]
   openTabs: OpenDocTab[]
+  detachedDrafts: Record<string, OpenDocTab[]>
   activeTabRelPath: string | null
   annotations: AnnotationThread[]
   activeAnnotationId: string | null
@@ -166,7 +171,7 @@ interface StudioState {
   setAssets: (assets: AssetNode[]) => void
   setCanonLocks: (locks: string[]) => void
   openOrFocusTab: (tab: OpenDocTab) => void
-  updateTabContent: (relPath: string, content: string, markSaved?: boolean) => void
+  updateTabContent: (relPath: string, content: string, markSaved?: boolean, projectId?: string, revision?: number) => void
   closeTab: (relPath: string) => void
   setActiveTab: (relPath: string) => void
   setAnnotations: (list: AnnotationThread[]) => void
@@ -251,6 +256,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   assets: [],
   canonLocks: [],
   openTabs: [],
+  detachedDrafts: {},
   activeTabRelPath: null,
   annotations: [],
   activeAnnotationId: null,
@@ -297,7 +303,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   updatingAllSkills: false,
   skillsUpdatedNotice: null,
   appInfo: {
-    version: '2.2.0',
+    version: APP_VERSION,
     author: '@LilHaopeng',
     repoUrl: 'https://github.com/LilHaopeng/inknexus-studio',
     authorUrl: 'https://github.com/LilHaopeng'
@@ -323,35 +329,67 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       proseReviewTiming: config.defaultProseReviewTiming ?? s.proseReviewTiming
     })),
   setProjects: (projects) => set({ projects }),
-  setActiveProject: (activeProject) => set({ activeProject }),
+  setActiveProject: (activeProject) =>
+    set((s) => {
+      if (activeProject?.id === s.activeProject?.id) return { activeProject }
+      // Navigation normally flushes edits first. Retain any drafts from direct
+      // project changes separately, never as tabs attached to the next book.
+      const detachedDrafts = { ...s.detachedDrafts }
+      const unsaved = s.openTabs.filter((tab) => tab.dirty)
+      if (s.activeProject && unsaved.length) detachedDrafts[s.activeProject.id] = unsaved
+      const openTabs = activeProject ? detachedDrafts[activeProject.id] ?? [] : []
+      if (activeProject) delete detachedDrafts[activeProject.id]
+      return {
+        activeProject, detachedDrafts, openTabs, activeTabRelPath: openTabs[0]?.relPath ?? null,
+        assets: [], canonLocks: [], annotations: [], activeAnnotationId: null, pendingProposal: null,
+        contextSlices: [], externalChangedRelPath: null, reviewHistory: [], lintReport: null
+      }
+    }),
   setAssets: (assets) => set({ assets }),
-  setCanonLocks: (canonLocks) => set({ canonLocks }),
+  setCanonLocks: (canonLocks) => set((s) => ({
+    canonLocks, openTabs: s.openTabs.map((t) => ({ ...t, locked: canonLocks.includes(t.relPath) }))
+  })),
   openOrFocusTab: (tab) =>
     set((s) => {
-      const exists = s.openTabs.find((t) => t.relPath === tab.relPath)
-      if (exists) {
+      const projectId = s.activeProject?.id
+      if (tab.projectId && tab.projectId !== projectId) return s
+      const relPath = tab.relPath.replace(/\\/g, '/')
+      const existing = s.openTabs.find((t) => t.relPath === relPath)
+      const incoming = { ...tab, projectId, relPath }
+      if (!existing) return { openTabs: [...s.openTabs, incoming], activeTabRelPath: relPath }
+      const keepLocal = existing.dirty || (tab.revision !== undefined && existing.revision !== tab.revision)
+      const refreshed = keepLocal ? { ...existing, locked: tab.locked } : {
+        ...incoming, revision: existing.revision,
+        reloadNumber: (existing.reloadNumber ?? 0) + Number(existing.content !== incoming.content)
+      }
+      return { openTabs: s.openTabs.map((t) => t === existing ? refreshed : t), activeTabRelPath: relPath }
+    }),
+  updateTabContent: (relPath, content, markSaved = false, projectId, revision) =>
+    set((s) => {
+      const update = (t: OpenDocTab): OpenDocTab => {
+        if (t.relPath !== relPath) return t
+        if (!markSaved) {
+          if (t.locked || content === t.content) return t
+          return { ...t, content, revision: (t.revision ?? 0) + 1, dirty: content !== t.savedContent }
+        }
+        // An older save may acknowledge its own baseline but not replace newer typing.
+        const newerEdits = revision !== undefined ? (t.revision ?? 0) !== revision : t.dirty && t.content !== content
         return {
-          openTabs: s.openTabs.map((t) => (t.relPath === tab.relPath ? { ...t, locked: tab.locked } : t)),
-          activeTabRelPath: tab.relPath
+          ...t, content: newerEdits ? t.content : content, savedContent: content,
+          dirty: newerEdits && t.content !== content,
+          reloadNumber: (t.reloadNumber ?? 0) + Number(!newerEdits && t.content !== content)
         }
       }
-      return { openTabs: [...s.openTabs, tab], activeTabRelPath: tab.relPath }
+      if (projectId && projectId !== s.activeProject?.id) {
+        const tabs = s.detachedDrafts[projectId]
+        if (!markSaved || !tabs) return s
+        return { detachedDrafts: { ...s.detachedDrafts, [projectId]: tabs.map(update).filter((t) => t.dirty) } }
+      }
+      return { openTabs: s.openTabs.map(update) }
     }),
-  updateTabContent: (relPath, content, markSaved = false) =>
-    set((s) => ({
-      openTabs: s.openTabs.map((t) =>
-        t.relPath === relPath
-          ? {
-              ...t,
-              content,
-              savedContent: markSaved ? content : t.savedContent,
-              dirty: markSaved ? false : content !== t.savedContent
-            }
-          : t
-      )
-    })),
   closeTab: (relPath) =>
     set((s) => {
+      if (s.openTabs.some((t) => t.relPath === relPath && t.dirty)) return s
       const next = s.openTabs.filter((t) => t.relPath !== relPath)
       const active =
         s.activeTabRelPath === relPath ? next[next.length - 1]?.relPath ?? null : s.activeTabRelPath

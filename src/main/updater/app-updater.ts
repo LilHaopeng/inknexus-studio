@@ -5,6 +5,7 @@ import os from 'os'
 import { createRequire } from 'module'
 import { spawn } from 'child_process'
 import type { AppUpdateInfo, PendingAppUpdate } from '@shared/types'
+import { APP_VERSION } from '@shared/app-version'
 
 const require = createRequire(import.meta.url)
 
@@ -257,9 +258,9 @@ export class AppUpdaterService {
 
   getCurrentVersion(): string {
     try {
-      return app.getVersion() || '2.0.0'
+      return app.getVersion() || APP_VERSION
     } catch {
-      return '2.0.0'
+      return APP_VERSION
     }
   }
 

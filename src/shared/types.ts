@@ -116,6 +116,8 @@ export interface AppConfig {
   defaultWorldOutlineReviewPolicy?: WorldOutlineReviewPolicy
   defaultProseReviewTiming?: ProseReviewTiming
   maxSwarmConcurrency: number
+  /** Zero or absent disables the per-batch crew-call limit. */
+  productionCallLimit?: number
   fontFamily: 'serif' | 'sans'
   fontSize: number
   lineHeight: number
@@ -560,6 +562,7 @@ export interface MonitorRecoveryCardPayload {
   currentSelection: AgentSelection
   status: 'pending' | 'resumed' | 'dismissed'
   resumeConfig: {
+    productionRunId?: string
     title: string
     mode: CreationMode
     subTemplate: SubTemplateId
@@ -674,7 +677,42 @@ export interface SteeringUserMessage {
   createdAt: number
 }
 
+/** A chapter can be recovered independently of the model chat transcript. */
+export interface ProductionUnit {
+  index: number
+  relPath: string
+  status: 'pending' | 'written' | 'approved'
+  baseVersion: string | null
+  version?: string
+  committed?: boolean
+  wordCount?: number
+  revisions: number
+  passedRounds: number[]
+  feedback?: string
+  reviewNotes?: string[]
+}
+
+export interface ProductionRun {
+  usage?: { calls: number; input: number; output: number; estimated: boolean }
+  hasCandidates?: boolean
+  id: string
+  title: string
+  projectRoot: string
+  status: 'queued' | 'running' | 'paused' | 'failed' | 'awaiting_user' | 'completed' | 'cancelled'
+  intent: 'create' | 'append' | 'rewrite' | 'review' | 'planning'
+  units: ProductionUnit[]
+  spec: SessionCreationParams
+  stage: PausedWorkflowPayload['pausedStage']
+  resume: MonitorRecoveryCardPayload['resumeConfig']
+  detail?: string
+  expectedTotal?: number
+  targetIndex?: number
+  startedAt: number
+  requestId?: string
+}
+
 export interface AgentSessionRecord {
+  productionRun?: ProductionRun
   id: string
   title: string
   customTitle?: string
@@ -822,6 +860,8 @@ export type SwarmStage =
   | 'review_round_2'
   | 'revising_2'
   | 'awaiting_user'
+  | 'applied'
+  | 'rejected'
   | 'paused'
   | 'failed'
   | 'cancelled'
@@ -851,12 +891,17 @@ export interface SwarmJob {
   stage: SwarmStage
   revisionRound: number
   progressLabel: string
+  /** The baseline observed before invoking the writer. null means a new file. */
+  originalText?: string | null
+  /** Resume a saved candidate at its next operation, not at the first prompt. */
+  nextStep?: 'writing' | 'linting' | 'final_lint' | 'self_review' | 'review_round_1' | 'review_round_2' | 'revising_1' | 'revising_2' | 'propose'
+  lint?: Pick<LintReport, 'status' | 'issues' | 'scriptName' | 'ranAt'>
   draftOutput?: string
   proposal?: DiffProposal
   reviewReports: Array<{
     round: number
     reviewer: string
-    verdict: 'PASS' | 'REVISE'
+    verdict: 'PASS' | 'REVISE' | 'UNKNOWN'
     summary: string
     issues: string[]
     timestamp: number
@@ -929,7 +974,13 @@ export interface ReviewHistoryEntry {
   targetLabel: string
   filePath?: string
   reviewMode: ReviewMode | 'lint'
-  verdict: 'PASS' | 'REVISE' | 'WARN'
+  verdict: 'PASS' | 'REVISE' | 'WARN' | 'UNKNOWN'
+  /** Exact immutable source versions and supplied review ranges, if recorded. */
+  coverage?: {
+    files: Array<{ relPath: string; version: string; length: number }>
+    ranges: Array<{ round: 1 | 2; relPath: string; start: number; end: number; verified: boolean }>
+    incomplete: string[]
+  }
   summary: string
   issues: Array<{ severity: 'error' | 'warn' | 'info'; message: string; line?: number }>
   reviewerNames: string[]

@@ -2,6 +2,8 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
+import { retainedJobs } from '../swarm/queue-history'
+import { relocatedFile, remapProjectCards } from './project-move'
 import type {
   AgentSessionRecord,
   AnnotationReply,
@@ -535,21 +537,38 @@ export class AppDataStore {
     this.writeIndexedProjects(list)
   }
 
+  hasProjectData(projectRoot: string): boolean {
+    return fs.existsSync(this.projectDir(projectRoot))
+  }
+
   migrateProjectDir(oldRoot: string, newRoot: string): void {
     const oldId = hashProjectId(oldRoot)
     const newId = hashProjectId(newRoot)
     if (oldId === newId) return
     const oldDir = this.projectDirById(oldId)
     const newDir = this.projectDirById(newId)
-    if (fs.existsSync(oldDir) && !fs.existsSync(newDir)) {
+    if (fs.existsSync(newDir)) throw new Error('目标已有作品记录，请重新选择分类。')
+    if (fs.existsSync(oldDir)) {
       fs.mkdirSync(path.dirname(newDir), { recursive: true })
       copyDirRecursiveSync(oldDir, newDir)
-      fs.rmSync(oldDir, { recursive: true, force: true })
+      // Old releases used absolute paths. Rebind them before dropping the old metadata.
+      const snapshots = this.listSnapshots(newRoot).map((snap) => ({
+        ...snap, filePath: relocatedFile(oldRoot, newRoot, snap.filePath)
+      }))
+      if (snapshots.length) atomicWriteJson(this.snapshotsMetaPath(newRoot), snapshots)
+      const annotations = this.listAnnotations(oldRoot)
+      if (annotations.length) atomicWriteJson(this.annotationsPath(newRoot), annotations)
+      const history = this.getChatMessages(oldRoot)
+      if (remapProjectCards(history, oldRoot, newRoot)) this.saveChatMessages(newRoot, history)
     }
     const next = this.listIndexedProjects().map((p) =>
       p.id === oldId ? { ...p, id: newId, rootPath: path.resolve(newRoot) } : p
     )
     this.writeIndexedProjects(next)
+    if (fs.existsSync(oldDir)) {
+      try { fs.rmSync(oldDir, { recursive: true, force: true }) }
+      catch (err) { console.warn('旧项目元数据暂时保留', err) }
+    }
   }
 
   // --- Annotations ---
@@ -557,18 +576,25 @@ export class AppDataStore {
     return path.join(this.projectDir(projectRoot), 'annotations.json')
   }
 
+  private annotationPath(projectRoot: string, value: string): string {
+    const rel = path.relative(projectRoot, path.resolve(projectRoot, value)).replace(/\\/g, '/')
+    return rel.startsWith('../') || path.isAbsolute(rel) ? value : rel
+  }
+
   listAnnotations(projectRoot: string, filePath?: string): AnnotationThread[] {
     const all = safeReadJson<AnnotationThread[]>(this.annotationsPath(projectRoot), [])
+      .map((a) => ({ ...a, filePath: this.annotationPath(projectRoot, a.filePath) }))
     if (!filePath) return all
-    const target = path.resolve(filePath).toLowerCase()
-    return all.filter((a) => path.resolve(a.filePath).toLowerCase() === target)
+    const target = this.annotationPath(projectRoot, filePath).toLowerCase()
+    return all.filter((a) => a.filePath.toLowerCase() === target)
   }
 
   upsertAnnotation(projectRoot: string, thread: AnnotationThread): AnnotationThread[] {
     const all = this.listAnnotations(projectRoot)
+    const normalized = { ...thread, filePath: this.annotationPath(projectRoot, thread.filePath) }
     const idx = all.findIndex((a) => a.id === thread.id)
-    if (idx >= 0) all[idx] = thread
-    else all.push(thread)
+    if (idx >= 0) all[idx] = normalized
+    else all.push(normalized)
     atomicWriteJson(this.annotationsPath(projectRoot), all)
     return all
   }
@@ -628,37 +654,43 @@ export class AppDataStore {
       createdAt: Date.now(),
       sizeBytes: Buffer.byteLength(content, 'utf8')
     }
-    const list = safeReadJson<SnapshotRecord[]>(this.snapshotsMetaPath(projectRoot), [])
+    const index = this.snapshotsMetaPath(projectRoot)
+    const list: SnapshotRecord[] = fs.existsSync(index) ? JSON.parse(fs.readFileSync(index, 'utf8')) : []
     list.unshift(rec)
 
     const maxPerFile = this.getConfig().maxSnapshotsPerFile || 40
     const targetNorm = rec.filePath.toLowerCase()
     let sameFileCount = 0
     const kept: SnapshotRecord[] = []
+    const obsolete: string[] = []
     for (const item of list) {
       if (item.filePath.toLowerCase() === targetNorm) {
         sameFileCount++
         if (sameFileCount > maxPerFile) {
           const oldBlob = path.join(blobDir, `${item.id}.txt`)
-          if (fs.existsSync(oldBlob)) fs.rmSync(oldBlob, { force: true })
+          obsolete.push(oldBlob)
           continue
         }
       }
       kept.push(item)
     }
 
-    atomicWriteJson(this.snapshotsMetaPath(projectRoot), kept)
+    atomicWriteJson(index, kept)
+    for (const oldBlob of obsolete) {
+      try { fs.rmSync(oldBlob, { force: true }) } catch { /* Keep orphaned backups if still open. */ }
+    }
     return rec
   }
 
   listSnapshots(projectRoot: string, filePath?: string): SnapshotRecord[] {
     const list = safeReadJson<SnapshotRecord[]>(this.snapshotsMetaPath(projectRoot), [])
     if (!filePath) return list
-    const norm = path.resolve(filePath).toLowerCase()
+    const norm = path.resolve(projectRoot, filePath).toLowerCase()
     return list.filter((s) => s.filePath.toLowerCase() === norm)
   }
 
   getSnapshotContent(projectRoot: string, snapshotId: string): string | null {
+    if (!/^snap_[\w-]+$/.test(snapshotId)) return null
     const blobPath = path.join(this.snapshotsBlobDir(projectRoot), `${snapshotId}.txt`)
     if (!fs.existsSync(blobPath)) return null
     return fs.readFileSync(blobPath, 'utf8')
@@ -745,17 +777,24 @@ export class AppDataStore {
 
   // --- Swarm History ---
   getSwarmJobs(): SwarmJob[] {
-    return safeReadJson<SwarmJob[]>(this.swarmHistoryPath, [])
+    const filename = this.swarmHistoryPath
+    if (!fs.existsSync(filename)) return []
+    const saved = safeReadJson<SwarmJob[] | null>(filename, null)
+    if (Array.isArray(saved) && saved.every((job) => job && job.id && job.config && Array.isArray(job.logs))) {
+      return saved
+    }
+    // Do not silently overwrite an unreadable queue on the next enqueue.
+    fs.copyFileSync(filename, `${filename}.${Date.now()}.unreadable`, fs.constants.COPYFILE_EXCL)
+    console.warn('[Swarm] 队列记录无法读取，原始记录已另存', filename)
+    return []
   }
 
   saveSwarmJobs(jobs: SwarmJob[]): void {
-    atomicWriteJson(this.swarmHistoryPath, jobs.slice(0, 200))
+    atomicWriteJson(this.swarmHistoryPath, retainedJobs(jobs))
   }
 
   clearSwarmHistory(): void {
-    if (fs.existsSync(this.swarmHistoryPath)) {
-      fs.rmSync(this.swarmHistoryPath, { force: true })
-    }
+    this.saveSwarmJobs(retainedJobs(this.getSwarmJobs(), 0))
   }
 
   // --- Agent Sessions (<appData>/agent-sessions/*.json) ---
@@ -1003,8 +1042,7 @@ export class AppDataStore {
     const swarmBytes = dirSizeBytes(path.join(this.rootDir, 'swarm'))
     const tempUpdateBytes = dirSizeBytes(path.join(os.tmpdir(), 'InkNexusStudio-Updates'))
     const tempAppBytes = dirSizeBytes(path.join(this.rootDir, 'temp-cache'))
-    const snapshotsTotalBytes = breakdown.reduce((acc, p) => acc + p.snapshotsBytes, 0)
-    const tempCacheBytes = tempUpdateBytes + tempAppBytes + snapshotsTotalBytes
+    const tempCacheBytes = tempUpdateBytes + tempAppBytes
     const totalBytes = dirSizeBytes(this.rootDir)
     return {
       rootDir: this.rootDir,
@@ -1021,17 +1059,6 @@ export class AppDataStore {
 
     const tempAppDir = path.join(this.rootDir, 'temp-cache')
     if (fs.existsSync(tempAppDir)) fs.rmSync(tempAppDir, { recursive: true, force: true })
-
-    const projectsDir = path.join(this.rootDir, 'projects')
-    if (fs.existsSync(projectsDir)) {
-      for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        const snapDir = path.join(projectsDir, entry.name, 'snapshots')
-        if (fs.existsSync(snapDir)) {
-          fs.rmSync(snapDir, { recursive: true, force: true })
-        }
-      }
-    }
   }
 
   deleteProjectData(projectId: string, scopes: StorageScope[]): void {

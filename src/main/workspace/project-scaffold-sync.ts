@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import type { CreationMode, SubTemplateId } from '@shared/types'
+import type { ProjectManager } from './project-manager'
 import { stripAgentMarkupForDisplay, stripAgentMarkupPreservingMarkdown } from '../../shared/agent-markup-filter'
 
 export const AUTO_SYNC_MARKER_PREFIX = '<!-- inknexus:auto-synced:'
@@ -22,6 +23,7 @@ const SCAFFOLD_META_LINE_RE =
   /^[-*]\s*\*\*(?:体量模板|剧种模板)\*\*\s*[:：]\s*(?:flash\s*\(1-3万字\)|microdrama\s*\(2-5万字\)|ai-drama|comic-drama|shadiao)\s*$/i
 
 export interface ScaffoldSyncParams {
+  projectManager?: ProjectManager
   projectRoot: string
   title: string
   mode: CreationMode
@@ -765,6 +767,12 @@ function buildDramaScaffold(ctx: {
 }
 
 export function syncProjectScaffoldFiles(params: ScaffoldSyncParams): string[] {
+  // Older integrations without access to this workspace's locks must never overwrite files.
+  const { projectManager } = params
+  if (!projectManager) {
+    console.warn('自动同步已跳过，尚未连接项目文件管理器。')
+    return []
+  }
   const projectRoot = path.resolve(params.projectRoot)
   if (!projectRoot || !fs.existsSync(projectRoot)) return []
 
@@ -793,26 +801,20 @@ export function syncProjectScaffoldFiles(params: ScaffoldSyncParams): string[] {
   const writeScaffoldIfAllowed = (relPath: string, body: string | null) => {
     if (!body || !body.trim()) return
     const normRel = relPath.replace(/\\/g, '/')
-    const absPath = path.resolve(projectRoot, ...normRel.split('/'))
-    if (!absPath.toLowerCase().startsWith(projectRoot.toLowerCase() + path.sep)) return
+    const absPath = projectManager.assertInsideProject(projectRoot, normRel)
+    if (projectManager.isCanonLocked(projectRoot, normRel)) return
 
-    if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
-      const existing = fs.readFileSync(absPath, 'utf8')
-      if (!isScaffoldPlaceholderContent(existing) && !isAutoSyncedUnmodified(existing)) {
-        // User manually customized this file; preserve their edits untouched.
-        return
-      }
-      const nextRaw = wrapWithAutoSyncMarker(body)
-      if (stripAutoSyncMarker(existing).trim() === stripAutoSyncMarker(nextRaw).trim()) {
-        return
-      }
-      fs.writeFileSync(absPath, nextRaw, 'utf8')
-      updated.push(normRel)
-      return
+    const existing = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : null
+    const nextRaw = wrapWithAutoSyncMarker(body)
+    if (existing !== null) {
+      if (!isScaffoldPlaceholderContent(existing) && !isAutoSyncedUnmodified(existing)) return
+      if (stripAutoSyncMarker(existing).trim() === stripAutoSyncMarker(nextRaw).trim()) return
     }
-
-    fs.mkdirSync(path.dirname(absPath), { recursive: true })
-    fs.writeFileSync(absPath, wrapWithAutoSyncMarker(body), 'utf8')
+    projectManager.writeFile(projectRoot, normRel, nextRaw, {
+      expectedContent: existing,
+      automated: true,
+      snapshot: { source: 'auto', summary: '同步创作资料前备份' }
+    })
     updated.push(normRel)
   }
 

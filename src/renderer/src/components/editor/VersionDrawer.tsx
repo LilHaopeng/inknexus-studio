@@ -5,10 +5,12 @@ import { History, RotateCcw, X } from 'lucide-react'
 import type { SnapshotRecord } from '@shared/types'
 import { useStudioStore } from '../../store/useStudioStore'
 
+import { reportSaveError, restoreEditorSnapshot } from '../../store/editor-files'
+
 interface VersionDrawerProps {
   open: boolean
   onClose: () => void
-  onRestored: (content: string) => void
+  onRestored: () => void
 }
 
 export const VersionDrawer: React.FC<VersionDrawerProps> = ({ open, onClose, onRestored }) => {
@@ -23,9 +25,16 @@ export const VersionDrawer: React.FC<VersionDrawerProps> = ({ open, onClose, onR
   const [selectedId, setSelectedId] = useState<string | null>(null)
 
   useEffect(() => {
+    let current = true
+    setSnapshots([])
+    setSelectedId(null)
+    setPreviewText(null)
     if (!open || !activeProject) return
-    void window.inknexus.snapshots.list(activeProject.rootPath).then((list) => setSnapshots(list as SnapshotRecord[]))
-  }, [open, activeProject])
+    void window.inknexus.snapshots.list(activeProject.rootPath, activeTabRelPath ?? undefined)
+      .then((list) => { if (current) setSnapshots(list as SnapshotRecord[]) })
+      .catch(reportSaveError)
+    return () => { current = false }
+  }, [open, activeProject, activeTabRelPath])
 
   useEffect(() => {
     if (!open) return
@@ -38,24 +47,23 @@ export const VersionDrawer: React.FC<VersionDrawerProps> = ({ open, onClose, onR
 
   if (!open || !activeProject) return null
 
-  const filtered = snapshots.filter(
-    (s) =>
-      !activeTabRelPath ||
-      s.filePath.endsWith(activeTabRelPath.replace(/\//g, '\\')) ||
-      s.filePath.endsWith(activeTabRelPath)
-  )
+  const filtered = snapshots
 
   const handleSelect = async (snap: SnapshotRecord) => {
     setSelectedId(snap.id)
     const content = await window.inknexus.snapshots.getContent(activeProject.rootPath, snap.id)
-    setPreviewText(content as string | null)
+    if (useStudioStore.getState().activeProject?.id === activeProject.id) setPreviewText(content as string | null)
   }
 
   const handleRestore = async (snap: SnapshotRecord) => {
     if (!activeTabRelPath) return
-    const content = await window.inknexus.snapshots.restore(activeProject.rootPath, activeTabRelPath, snap.id)
-    onRestored(content)
-    onClose()
+    try {
+      await restoreEditorSnapshot(activeProject, activeTabRelPath, snap.id)
+      onRestored()
+      onClose()
+    } catch (err) {
+      reportSaveError(err)
+    }
   }
 
   return createPortal(

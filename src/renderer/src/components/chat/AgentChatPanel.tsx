@@ -807,7 +807,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                             : 'bg-danger-soft text-danger'
                       }`}
                     >
-                      {entry.verdict === 'PASS' ? '通过' : entry.verdict === 'WARN' ? '提醒' : '建议修订'}
+                      {entry.verdict === 'PASS' ? '通过' : entry.verdict === 'WARN' ? '提醒' : entry.verdict === 'UNKNOWN' ? '待核验' : '建议修订'}
                     </span>
                   </div>
 

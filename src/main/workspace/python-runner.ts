@@ -6,7 +6,9 @@ import type { CreationMode, LintIssue, LintReport, SkillId } from '@shared/types
 import { stripAgentMarkupForDisplay } from '../../shared/agent-markup-filter'
 import { buildPythonEnvWithDeps, findRealPythonAsync } from '../installer/windows-env-setup'
 import { SkillLoader } from '../orchestrator/skill-loader'
-import { isSubstantiveExportFile } from './project-export'
+import { countSubstantiveBodyChars, scanExportableAssets, uniqueDeliveryFileName } from './project-export'
+import os from 'os'
+import mammoth from 'mammoth'
 
 function escapeXml(text: string): string {
   return text
@@ -147,34 +149,30 @@ export function buildSimpleDocxBuffer(title: string, sections: Array<{ heading: 
   ])
 }
 
-function collectChapterFiles(projectRoot: string, mode: CreationMode): Array<{ heading: string; body: string }> {
-  const dirCandidates =
-    mode === 'drama-script'
-      ? [path.join(projectRoot, '剧本'), path.join(projectRoot, '正文')]
-      : [path.join(projectRoot, '正文'), projectRoot]
-  const chapters: Array<{ heading: string; body: string }> = []
-  const seen = new Set<string>()
+type ExportChapter = { heading: string; body: string }
 
-  for (const dir of dirCandidates) {
-    if (!fs.existsSync(dir)) continue
-    const entries = fs
-      .readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isFile() && /\.(md|txt)$/i.test(e.name) && !/(声口卡|状态|大纲|脑洞|总案)/.test(e.name))
-      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (seen.has(full.toLowerCase())) continue
-      seen.add(full.toLowerCase())
-      if (!isSubstantiveExportFile(full)) continue
-      const raw = fs.readFileSync(full, 'utf8')
-      const clean = stripAgentMarkupForDisplay(raw).replace(/<!--[\s\S]*?-->/g, '').trim()
-      const heading = ent.name.replace(/\.(md|txt)$/i, '')
-      chapters.push({ heading, body: clean })
-    }
-    if (chapters.length > 0) break
-  }
+function normalizedText(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '').replace(/^\s*#{1,6}\s+/gm, '').replace(/\s+/g, '')
+}
 
-  return chapters
+/** Read the generated Word document back, before it can be advertised in the UI. */
+export async function buildVerifiedDocxBuffer(title: string, sections: ExportChapter[]): Promise<Buffer> {
+  const buffer = buildSimpleDocxBuffer(title, sections)
+  const extracted = await mammoth.extractRawText({ buffer })
+  const expected = [title, ...sections.flatMap((s) => [s.heading, s.body])].map(normalizedText).join('')
+  if (normalizedText(extracted.value) !== expected) throw new Error('Word 内容和交付清单不一致，请重新导出。')
+  return buffer
+}
+
+function collectChapterFiles(projectRoot: string): ExportChapter[] {
+  return scanExportableAssets(projectRoot, { strict: true })
+    .filter((f) => f.category === 'prose')
+    .map((f) => {
+      const raw = fs.readFileSync(f.absPath, 'utf8')
+      if (countSubstantiveBodyChars(raw) === 0) throw new Error(`章节为空或尚未写作：${f.relPath}`)
+      const body = raw.replace(/<!--[\s\S]*?-->/g, '').trim()
+      return { heading: f.heading, body }
+    })
 }
 
 export function parseLintOutput(rawOutput: string, exitCode: number, scriptName: string): LintReport {
@@ -328,84 +326,83 @@ export class PythonRunner {
   }): Promise<{ ok: boolean; outputFiles: string[]; log: string }> {
     const deliveryDir = path.join(params.projectRoot, '交付')
     fs.mkdirSync(deliveryDir, { recursive: true })
-    const safeTitle = params.title.replace(/[\\/:*?"<>|]/g, '_')
-    const outDocx = path.join(deliveryDir, `《${safeTitle}》_交付.docx`)
-    const outTxt = path.join(deliveryDir, `《${safeTitle}》_平台发布.txt`)
+    const chapters = collectChapterFiles(params.projectRoot)
+    if (chapters.length === 0) return { ok: false, outputFiles: [], log: '未找到可导出的正文章节。' }
 
-    let scriptPath: string | null = null
-    let args: string[] = []
-    const outputFiles: string[] = []
+    const outDocx = path.join(deliveryDir, uniqueDeliveryFileName(params.title))
+    const outTxt = outDocx.replace(/\.docx$/, '.txt')
+    const needWord = params.format !== 'txt'
+    const needText = params.format !== 'docx'
+    const script = params.mode === 'short-webnovel'
+      ? this.skillLoader.getScriptPath('webnovel-short-studio', 'export_short.py')
+      : params.mode === 'drama-script'
+        ? this.skillLoader.getScriptPath('ai-drama-script-studio', 'export_drama.py')
+        : this.skillLoader.getScriptPath('story-prose-writer', 'build_prose_docx.py')
 
-    if (params.mode === 'short-webnovel') {
-      scriptPath = this.skillLoader.getScriptPath('webnovel-short-studio', 'export_short.py')
-      args = ['--chapters-dir', path.join(params.projectRoot, '正文'), '--title', safeTitle]
-      if (params.format === 'docx' || params.format === 'both') {
-        args.push('--out-docx', outDocx)
-        outputFiles.push(outDocx)
+    // The Python scripts glob a flat folder. Stage only the manifest, ordered and frozen,
+    // so they cannot silently miss a volume or add a reference/placeholder chapter.
+    if (script && await this.ensurePythonExe()) {
+      const tmpRoot = fs.realpathSync(os.tmpdir())
+      const stage = fs.mkdtempSync(path.join(tmpRoot, 'ink-delivery-'))
+      try {
+        const dir = path.join(stage, params.mode === 'drama-script' ? '剧本' : '正文')
+        fs.mkdirSync(dir)
+        chapters.forEach(({ heading, body }, i) => {
+          const raw = /^#\s+/.test(body) ? body : `# ${heading}\n\n${body}`
+          fs.writeFileSync(path.join(dir, `chapter-${String(i + 1).padStart(6, '0')}.md`), raw, 'utf8')
+        })
+        const doc = path.join(stage, 'delivery.docx')
+        const txt = path.join(stage, 'delivery.txt')
+        const args = params.mode === 'drama-script'
+          ? ['--root', stage, '--bible', path.join(params.projectRoot, '00_季播总案与资产表.md')]
+          : ['--chapters-dir', dir]
+        args.push('--title', params.title)
+        if (params.mode === 'long-novel') args.push('--out', doc, '--preset', params.preset ?? 'book')
+        else if (needWord) args.push('--out-docx', doc)
+        if (needText) args.push('--out-txt', txt)
+        const result = await this.runScript(script, args, stage)
+        const files = [...(needWord ? [[doc, outDocx]] : []), ...(needText ? [[txt, outTxt]] : [])]
+        if (result.code === 0 && files.every(([f]) => fs.existsSync(f) && fs.statSync(f).size > 0)) {
+          // Validate the read-back including the end of every chapter. Any mismatch
+          // falls back to the exact same immutable input using the built-in renderer.
+          const valid = await Promise.all(files.map(async ([f]) => {
+            const output = f === doc
+              ? await mammoth.extractRawText({ path: f }).then((result) => result.value, () => '')
+              : fs.readFileSync(f, 'utf8')
+            const normalize = (value: string) => normalizedText(value).replace(/[*_`#~>-]/g, '')
+            const clean = normalize(output)
+            let cursor = 0
+            return chapters.every(({ body }) => {
+              const needle = normalize(body.replace(/^#\s+[^\n]*\n/, ''))
+              const start = clean.indexOf(needle, cursor)
+              cursor = start + needle.length
+              return needle.length > 0 && start >= 0
+            })
+          }))
+          if (valid.every(Boolean)) {
+            for (const [src, dest] of files) fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL)
+            return { ok: true, outputFiles: files.map(([, dest]) => dest), log: result.stdout }
+          }
+        }
+      } finally {
+        if (path.dirname(stage) === tmpRoot && fs.realpathSync(stage) === stage) {
+          fs.rmSync(stage, { recursive: true, force: true })
+        }
       }
-      if (params.format === 'txt' || params.format === 'both') {
-        args.push('--out-txt', outTxt)
-        outputFiles.push(outTxt)
-      }
-    } else if (params.mode === 'drama-script') {
-      scriptPath = this.skillLoader.getScriptPath('ai-drama-script-studio', 'export_drama.py')
-      args = ['--root', params.projectRoot, '--title', safeTitle]
-      if (params.format === 'docx' || params.format === 'both') {
-        args.push('--out-docx', outDocx)
-        outputFiles.push(outDocx)
-      }
-      if (params.format === 'txt' || params.format === 'both') {
-        args.push('--out-txt', outTxt)
-        outputFiles.push(outTxt)
-      }
-    } else {
-      scriptPath = this.skillLoader.getScriptPath('story-prose-writer', 'build_prose_docx.py')
-      args = [
-        '--chapters-dir',
-        path.join(params.projectRoot, '正文'),
-        '--out',
-        outDocx,
-        '--title',
-        safeTitle,
-        '--preset',
-        params.preset ?? 'book'
-      ]
-      outputFiles.push(outDocx)
     }
 
-    const py = scriptPath ? await this.ensurePythonExe() : null
-    if (scriptPath && py) {
-      const res = await this.runScript(scriptPath, args, params.projectRoot)
-      const produced = outputFiles.filter((f) => fs.existsSync(f))
-      if (res.code === 0 && produced.length > 0) {
-        const log = [res.stdout, res.stderr].filter(Boolean).join('\n').trim()
-        return { ok: true, outputFiles: produced, log }
-      }
-    }
-
-    // Pure-TypeScript fallback exporter (zero-Python safe)
-    const chapters = collectChapterFiles(params.projectRoot, params.mode)
-    if (chapters.length === 0) {
-      return { ok: false, outputFiles: [], log: '未找到可导出的正文章节。' }
-    }
-
+    const sections = chapters.map(({ heading, body }) => ({ heading, body: stripAgentMarkupForDisplay(body) }))
     const written: string[] = []
-    if (params.format === 'docx' || params.format === 'both') {
-      const buf = buildSimpleDocxBuffer(params.title, chapters)
-      fs.writeFileSync(outDocx, buf)
+    if (needWord) {
+      fs.writeFileSync(outDocx, await buildVerifiedDocxBuffer(params.title, sections), { flag: 'wx' })
       written.push(outDocx)
     }
-    if (params.format === 'txt' || params.format === 'both') {
-      const txtOut = chapters.map((c) => `${c.heading}\n\n${c.body}`).join('\n\n====================\n\n')
-      fs.writeFileSync(outTxt, txtOut, 'utf8')
+    if (needText) {
+      const text = sections.map((s) => `${s.heading}\n\n${s.body}`).join('\n\n====================\n\n')
+      fs.writeFileSync(outTxt, text, { flag: 'wx', encoding: 'utf8' })
       written.push(outTxt)
     }
-
-    return {
-      ok: written.length > 0,
-      outputFiles: written,
-      log: `已使用内置纯净排版引擎完成导出（共 ${chapters.length} 篇章节，无需依赖本机 Python）。`
-    }
+    return { ok: true, outputFiles: written, log: `已使用内置排版引擎完成导出（共 ${sections.length} 篇章节）。` }
   }
 
   async exportSelectedAssets(params: {
@@ -430,9 +427,12 @@ export class PythonRunner {
       if (!abs.toLowerCase().startsWith(resolvedRoot.toLowerCase() + path.sep)) {
         throw new Error(`安全拦截：路径越界 (${rel})`)
       }
-      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`待导出文件不存在：${rel}`)
       const raw = fs.readFileSync(abs, 'utf8')
       const clean = stripAgentMarkupForDisplay(raw).replace(/<!--[\s\S]*?-->/g, '').trim()
+      if (!clean || (params.category === 'prose' && countSubstantiveBodyChars(raw) === 0)) {
+        throw new Error(`待导出文件没有有效正文：${rel}`)
+      }
       const heading = path.basename(abs).replace(/\.(md|txt|docx|pdf)$/i, '')
       sections.push({ heading, body: clean })
     }
@@ -455,12 +455,12 @@ export class PythonRunner {
         let baseName = sec.heading.replace(/[\\/:*?"<>|]/g, '_') || '章节'
         let candidate = baseName
         let idx = 2
-        while (usedNames.has(candidate.toLowerCase())) {
+        while (usedNames.has(candidate.toLowerCase()) || fs.existsSync(path.join(subDir, `${candidate}.docx`))) {
           candidate = `${baseName}_${idx++}`
         }
         usedNames.add(candidate.toLowerCase())
         const outPath = path.join(subDir, `${candidate}.docx`)
-        fs.writeFileSync(outPath, buildSimpleDocxBuffer(sec.heading, [{ heading: '', body: sec.body }]))
+        fs.writeFileSync(outPath, await buildVerifiedDocxBuffer(sec.heading, [{ heading: '', body: sec.body }]), { flag: 'wx' })
         outputFiles.push(outPath)
       }
       return {
@@ -491,17 +491,20 @@ export class PythonRunner {
       docTitle = `《${params.title}》精选正文`
     }
     if (params.preferredFileName?.trim()) {
-      outFileName = params.preferredFileName.trim()
+      outFileName = path.basename(params.preferredFileName.trim())
     }
 
+    if (fs.existsSync(path.join(deliveryDir, outFileName))) {
+      outFileName = uniqueDeliveryFileName(safeTitle)
+    }
     const outPath = path.join(deliveryDir, outFileName)
-    const buf = buildSimpleDocxBuffer(
+    const buf = await buildVerifiedDocxBuffer(
       docTitle,
       sections.length === 1 && params.category === 'prose'
         ? [{ heading: '', body: sections[0].body }]
         : sections
     )
-    fs.writeFileSync(outPath, buf)
+    fs.writeFileSync(outPath, buf, { flag: 'wx' })
 
     return {
       ok: true,

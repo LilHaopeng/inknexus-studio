@@ -17,6 +17,7 @@
     }
   },
   "include": [
+    "package.json",
     "electron.vite.config.*",
     "src/main/**/*",
     "src/preload/**/*",

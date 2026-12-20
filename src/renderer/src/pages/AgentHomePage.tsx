@@ -76,6 +76,7 @@ import {
 import { isProjectBeingEditedByAgent } from '@shared/workspace-activity'
 import heroMascot from '../assets/brand/hero-mascot.png'
 import { useStudioStore } from '../store/useStudioStore'
+import { applyEditorRevision, flushEditor, reloadEditorFile, reportSaveError, saveEditorFile, useEditorAutosave } from '../store/editor-files'
 import { ContextRingIndicator } from '../components/agent/ContextRingIndicator'
 import { ChatMarkdown } from '../components/agent/ChatMarkdown'
 import { ChatProcessPanel } from '../components/agent/ChatProcessPanel'
@@ -112,11 +113,13 @@ import { ExpandedComposerModal } from '../components/ui/ExpandedComposerModal'
 import { AssetCategoryPanel, type AssetCategoryKey } from '../components/workbench/AssetCategoryPanel'
 import { OfficeEditor } from '../components/editor/OfficeEditor'
 import { StoryBoardModal } from '../components/editor/StoryBoardModal'
+import { SessionTargetPicker } from '../components/agent/SessionTargetPicker'
 
 interface AgentSessionsBridge {
   list: () => Promise<AgentSessionRecord[]>
   create: (params?: {
     title?: string
+    initialProjectRoots?: string[]
     mode?: CreationMode
     subTemplate?: SubTemplateId
     targetWordCount?: number
@@ -373,6 +376,24 @@ const DEFAULT_PERMISSION: SessionPermissionPolicy = {
   autoGrantedProjectRoots: []
 }
 
+/** A stale completion cannot release a newer request for the same session. */
+function useSessionRequests() {
+  const active = useRef(new Map<string, symbol>())
+  const [, refresh] = React.useReducer((n: number) => n + 1, 0)
+  const clear = (id?: string) => {
+    if (id && active.current.delete(id)) refresh()
+  }
+  const start = (id: string) => {
+    const request = Symbol()
+    active.current.set(id, request)
+    refresh()
+    return () => {
+      if (active.current.get(id) === request) clear(id)
+    }
+  }
+  return { active, start, clear }
+}
+
 export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject }) => {
   const {
     config,
@@ -388,7 +409,6 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     openTabs,
     activeTabRelPath,
     openOrFocusTab,
-    updateTabContent,
     annotations,
     setAnnotations,
     setPendingProposal,
@@ -452,7 +472,6 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       openTabs: s.openTabs,
       activeTabRelPath: s.activeTabRelPath,
       openOrFocusTab: s.openOrFocusTab,
-      updateTabContent: s.updateTabContent,
       annotations: s.annotations,
       setAnnotations: s.setAnnotations,
       setPendingProposal: s.setPendingProposal,
@@ -548,16 +567,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     y: number
     below: boolean
   } | null>(null)
-  const [sendingTurnSessionId, setSendingTurnSessionId] = useState<string | null>(null)
-  const [cardBusySessionId, setCardBusySessionId] = useState<string | null>(null)
+  const turns = useSessionRequests()
+  const cards = useSessionRequests()
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null)
   const [editingQueueDraft, setEditingQueueDraft] = useState('')
-  const cardBusySessionIdRef = useRef<string | null>(null)
-  const stoppedManuallyRef = useRef(false)
+  const stoppedManuallyRef = useRef(new Set<string>())
   const prevIsWorkingRef = useRef(false)
-  useEffect(() => {
-    cardBusySessionIdRef.current = cardBusySessionId
-  }, [cardBusySessionId])
 
   // UI modals & right pane state (collapsed by default, persisted in Zustand across page switches)
   const rightCollapsed = !agentHomeRightOpen
@@ -583,7 +598,6 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null)
   const writingSettingsPopoverRef = useRef<HTMLDivElement>(null)
   const writingSettingsBtnRef = useRef<HTMLButtonElement>(null)
-  const lastAutoSnapRef = useRef<Record<string, number>>({})
   const exactTelemetryRequestIdsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
@@ -615,8 +629,9 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     () => agentSessions.find((s) => s.id === activeAgentSessionId) ?? agentSessions[0] ?? null,
     [agentSessions, activeAgentSessionId]
   )
-  const sendingTurn = Boolean(sendingTurnSessionId && sendingTurnSessionId === activeSession?.id)
-  const cardBusy = Boolean(cardBusySessionId && cardBusySessionId === activeSession?.id)
+  const sendingTurn = Boolean(activeSession && turns.active.current.has(activeSession.id))
+  const cardBusy = Boolean(activeSession && cards.active.current.has(activeSession.id))
+  const productionBusy = activeSession?.productionRun?.status === 'running' || activeSession?.productionRun?.status === 'queued'
 
   const hasConfirmedSpec = useMemo(
     () =>
@@ -961,7 +976,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
             !updated.workflowStartedAt &&
             !(updated.liveWorkflowSteps && updated.liveWorkflowSteps.length > 0) &&
             !anyWorking &&
-            cardBusySessionIdRef.current !== updated.id &&
+            !cards.active.current.has(updated.id) &&
             (st.statusText.includes('交接下一环节') ||
               st.statusText.includes('等待总管处理') ||
               st.streamingSessionId === updated.id)
@@ -1120,10 +1135,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         resetPendingDeltas()
         exactTelemetryRequestIdsRef.current.delete(ev.requestId)
         const isSubMember = Boolean(ev.memberRole && ev.memberRole !== 'coordinator')
-        const isCardBusyForEvent = Boolean(
-          cardBusySessionIdRef.current &&
-            (!ev.swarmSessionId || cardBusySessionIdRef.current === ev.swarmSessionId)
-        )
+        const isCardBusyForEvent = cards.active.current.has(ev.swarmSessionId ?? st.activeAgentSessionId ?? '')
         if (isSubMember || isCardBusyForEvent) {
           // Do NOT prematurely wipe the overall crew workflow status when a single sub-agent finishes
           setStreamingState({
@@ -1217,24 +1229,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     void buildAnnotationPrompt()
   }, [pendingAnnotationHandoff, setPendingAnnotationHandoff, projects, mode])
 
-  // Embedded right-side editor auto-save (1s debounce)
-  useEffect(() => {
-    if (!activeProject || !activeTab || !activeTab.dirty || activeTab.locked) return
-    const timer = setTimeout(() => {
-      const state = useStudioStore.getState()
-      const current = state.openTabs.find((t) => t.relPath === activeTab.relPath)
-      if (!current || !current.dirty || current.locked || !state.activeProject) return
-      const now = Date.now()
-      const lastSnap = lastAutoSnapRef.current[current.relPath] ?? 0
-      const shouldSnap = now - lastSnap > 180_000
-      if (shouldSnap) lastAutoSnapRef.current[current.relPath] = now
-      void window.inknexus.projects
-        .writeFile(state.activeProject.rootPath, current.relPath, current.content, shouldSnap)
-        .then(() => updateTabContent(current.relPath, current.content, true))
-        .catch(() => {})
-    }, 1000)
-    return () => clearTimeout(timer)
-  }, [activeProject, activeTab?.relPath, activeTab?.content, activeTab?.dirty, activeTab?.locked, updateTabContent])
+  useEditorAutosave(activeProject, openTabs)
 
   const ensureActiveSession = useCallback(async (): Promise<AgentSessionRecord> => {
     if (activeSession) return activeSession
@@ -1309,6 +1304,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     async (projectRoot: string, relPath: string, name?: string) => {
       try {
         const { content } = await window.inknexus.projects.readFile(projectRoot, relPath)
+        if (useStudioStore.getState().activeProject?.rootPath !== projectRoot) return
         const locks = useStudioStore.getState().canonLocks
         openOrFocusTab({
           relPath,
@@ -1321,7 +1317,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         const proj = useStudioStore.getState().activeProject
         if (proj) {
           const slices = await window.inknexus.prompt.assembleContext(projectRoot, relPath, proj.mode)
-          setContextSlices(slices)
+          if (useStudioStore.getState().activeProject?.id === proj.id) setContextSlices(slices)
         }
       } catch (err) {
         toast.error(`打开文件失败：${err instanceof Error ? err.message : String(err)}`)
@@ -1342,6 +1338,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           toast.error('未找到对应作品目录')
           return
         }
+        if (!(await flushEditor())) return
         setActiveProject(proj)
         const [tree, locks, anns, reviews] = await Promise.all([
           window.inknexus.projects.assets(proj.rootPath),
@@ -1349,6 +1346,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           window.inknexus.annotations.list(proj.rootPath),
           window.inknexus.reviews.list(proj.rootPath)
         ])
+        if (useStudioStore.getState().activeProject?.id !== proj.id) return
         setAssets(tree)
         setCanonLocks(locks)
         setAnnotations(anns)
@@ -1574,7 +1572,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
 
     const currentlyWorking =
       !sendOpts?.forceNormal &&
-      (isGenerating ||
+      (isGeneratingForActive ||
+        productionBusy ||
         sendingTurn ||
         cardBusy ||
         Boolean(activeSession?.members.some((m) => m.state === 'working')))
@@ -1611,7 +1610,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       if (modeToApply === 'steer' && swarmBoard?.steer) {
         const targetSid = activeSession.id
         const startedAt = Date.now()
-        setSendingTurnSessionId(targetSid)
+        const finishTurn = turns.start(targetSid)
         setStreamingState({
           isGenerating: true,
           streamingSessionId: targetSid,
@@ -1637,7 +1636,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         } catch (err) {
           toast.error(`即时引导失败：${err instanceof Error ? err.message : String(err)}`)
         } finally {
-          setSendingTurnSessionId((prev) => (prev === targetSid ? null : prev))
+          finishTurn()
           const curSid = useStudioStore.getState().streamingSessionId
           if (!curSid || curSid === targetSid) {
             setStreamingState({
@@ -1657,8 +1656,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       }
     }
 
-    if (sendingTurnSessionId) return
-    stoppedManuallyRef.current = false
+    if (turns.active.current.has(sendOpts?.targetSession?.id ?? activeSession?.id ?? '')) return
 
     const effMode = overrideSpec?.mode ?? mode
     const effSub = overrideSpec?.subTemplate ?? subTemplate
@@ -1685,9 +1683,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
 
     const sess = sendOpts?.targetSession ?? (await ensureActiveSession())
     const targetSid = sess.id
+    stoppedManuallyRef.current.delete(targetSid)
     setSpecLocked(true)
     setWritingSettingsOpen(false)
-    setSendingTurnSessionId(targetSid)
+    const finishTurn = turns.start(targetSid)
     setHandoffBanner(null)
     setReviewMode(effReview, false)
     setWorldOutlineReviewPolicy(effWoReviewPolicy)
@@ -1763,7 +1762,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       } catch (err) {
         toast.error(`发送失败：${err instanceof Error ? err.message : String(err)}`)
       } finally {
-        setSendingTurnSessionId((prev) => (prev === targetSid ? null : prev))
+        finishTurn()
         const curSid = useStudioStore.getState().streamingSessionId
         if (!curSid || curSid === targetSid) {
           setStreamingState({
@@ -1825,7 +1824,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         messages: [...sess.messages, userMsg],
         updatedAt: now
       })
-      setSendingTurnSessionId((prev) => (prev === targetSid ? null : prev))
+      finishTurn()
       toast.info('当前处于前端预览态，等待 DSH Swarm 引擎连接后将自动调度总管执行')
     }
   }
@@ -1850,7 +1849,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   }
 
   const handleSaveEditAndResend = async (msg: ChatMessage) => {
-    if (!activeSession || sendingTurnSessionId) return
+    if (!activeSession || turns.active.current.has(activeSession.id)) return
     const nextContent = editingDraft.trim()
     if (!nextContent && (!msg.imageAttachments || msg.imageAttachments.length === 0)) {
       toast.warning('消息内容不能为空')
@@ -1862,7 +1861,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       return
     }
     const targetSid = activeSession.id
-    setSendingTurnSessionId(targetSid)
+    const finishTurn = turns.start(targetSid)
     setEditingMsgId(null)
     setStreamingState({
       isGenerating: true,
@@ -1882,7 +1881,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`重新发送失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setSendingTurnSessionId((prev) => (prev === targetSid ? null : prev))
+      finishTurn()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         setStreamingState({ isGenerating: false, streamingSessionId: null, statusText: '' })
@@ -1891,14 +1890,14 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   }
 
   const handleRegenerateTurn = async (msg: ChatMessage) => {
-    if (!activeSession || sendingTurnSessionId) return
+    if (!activeSession || turns.active.current.has(activeSession.id)) return
     const { swarmBoard } = getDshBridge()
     if (!swarmBoard?.regenerateTurn) {
       toast.error('当前运行环境暂不支持重新生成')
       return
     }
     const targetSid = activeSession.id
-    setSendingTurnSessionId(targetSid)
+    const finishTurn = turns.start(targetSid)
     setStreamingState({
       isGenerating: true,
       streamingSessionId: targetSid,
@@ -1916,7 +1915,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`重新生成失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setSendingTurnSessionId((prev) => (prev === targetSid ? null : prev))
+      finishTurn()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         setStreamingState({ isGenerating: false, streamingSessionId: null, statusText: '' })
@@ -1975,11 +1974,11 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     writingStyleCustom?: string
     extraNote?: string
   }) => {
-    if (!activeSession || cardBusySessionId) return
+    if (!activeSession || cards.active.current.has(activeSession.id)) return
     const targetSid = activeSession.id
-    stoppedManuallyRef.current = false
+    stoppedManuallyRef.current.delete(targetSid)
     const { swarmBoard } = getDshBridge()
-    setCardBusySessionId(targetSid)
+    const finishCard = cards.start(targetSid)
     setStreamingState({ streamingSessionId: targetSid, streamingStartedAt: Date.now() })
     setReviewMode(params.reviewMode, true)
     if (params.worldOutlineReviewPolicy) {
@@ -2020,7 +2019,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`调度失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCardBusySessionId((prev) => (prev === targetSid ? null : prev))
+      finishCard()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         clearStreamingState()
@@ -2032,10 +2031,10 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     approvalId: string,
     decision: 'allowed-once' | 'allowed-session' | 'rejected'
   ) => {
-    if (!activeSession || cardBusySessionId) return
+    if (!activeSession || cards.active.current.has(activeSession.id)) return
     const targetSid = activeSession.id
     const { agentSessions: sessionsApi } = getDshBridge()
-    setCardBusySessionId(targetSid)
+    const finishCard = cards.start(targetSid)
     try {
       if (sessionsApi?.resolveApproval) {
         const updated = await sessionsApi.resolveApproval(targetSid, approvalId, decision)
@@ -2044,7 +2043,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`授权处理失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCardBusySessionId((prev) => (prev === targetSid ? null : prev))
+      finishCard()
     }
   }
 
@@ -2053,12 +2052,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     decision: 'continue' | 'revise'
     extraNote?: string
   }) => {
-    if (!activeSession || cardBusySessionId) return
+    if (!activeSession || cards.active.current.has(activeSession.id)) return
     const { swarmBoard } = getDshBridge()
     if (!swarmBoard?.continueCheckpoint) return
     const targetSid = activeSession.id
-    stoppedManuallyRef.current = false
-    setCardBusySessionId(targetSid)
+    stoppedManuallyRef.current.delete(targetSid)
+    const finishCard = cards.start(targetSid)
     setStreamingState({ streamingSessionId: targetSid, streamingStartedAt: Date.now() })
     try {
       const updated = await swarmBoard.continueCheckpoint({
@@ -2076,7 +2075,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`阶段推进失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCardBusySessionId((prev) => (prev === targetSid ? null : prev))
+      finishCard()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         clearStreamingState()
@@ -2089,12 +2088,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     action: 'retry-lower-or-off' | 'switch-model-and-resume' | 'dismiss'
     selection?: AgentSelection
   }) => {
-    if (!activeSession || cardBusySessionId) return
+    if (!activeSession || cards.active.current.has(activeSession.id)) return
     const { swarmBoard } = getDshBridge()
     if (!swarmBoard?.recoverPipeline) return
     const targetSid = activeSession.id
-    stoppedManuallyRef.current = false
-    setCardBusySessionId(targetSid)
+    stoppedManuallyRef.current.delete(targetSid)
+    const finishCard = cards.start(targetSid)
     setStreamingState({ streamingSessionId: targetSid, streamingStartedAt: Date.now() })
     try {
       const updated = await swarmBoard.recoverPipeline({
@@ -2110,7 +2109,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`恢复执行失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCardBusySessionId((prev) => (prev === targetSid ? null : prev))
+      finishCard()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         clearStreamingState()
@@ -2123,12 +2122,12 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     action: 'resume' | 'discard'
     extraNote?: string
   }) => {
-    if (!activeSession || cardBusySessionId) return
+    if (!activeSession || cards.active.current.has(activeSession.id)) return
     const { swarmBoard } = getDshBridge()
     if (!swarmBoard?.resumePausedWorkflow) return
     const targetSid = activeSession.id
-    stoppedManuallyRef.current = false
-    setCardBusySessionId(targetSid)
+    stoppedManuallyRef.current.delete(targetSid)
+    const finishCard = cards.start(targetSid)
     setStreamingState({ streamingSessionId: targetSid, streamingStartedAt: Date.now() })
     try {
       const updated = await swarmBoard.resumePausedWorkflow({
@@ -2144,7 +2143,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } catch (err) {
       toast.error(`恢复工作流失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCardBusySessionId((prev) => (prev === targetSid ? null : prev))
+      finishCard()
       const curSid = useStudioStore.getState().streamingSessionId
       if (!curSid || curSid === targetSid) {
         clearStreamingState()
@@ -2208,13 +2207,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   const handleEmbeddedSave = async () => {
     if (!activeProject || !activeTab) return
     try {
-      await window.inknexus.projects.writeFile(
-        activeProject.rootPath,
-        activeTab.relPath,
-        activeTab.content,
-        true
-      )
-      updateTabContent(activeTab.relPath, activeTab.content, true)
+      await saveEditorFile(activeProject, activeTab.relPath, true)
       toast.success(`已保存 ${activeTab.name}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -2224,13 +2217,14 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   const handleEmbeddedToggleLock = async () => {
     if (!activeProject || !activeTab) return
     const locked = canonLocks.includes(activeTab.relPath)
+    if (!locked && !(await flushEditor())) return
     const nextLocks = await window.inknexus.canon.set(
       activeProject.rootPath,
       activeTab.relPath,
       !locked
     )
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setCanonLocks(nextLocks)
-    openOrFocusTab({ ...activeTab, locked: !locked })
     toast.success(!locked ? '已锁定为正典只读' : '已解除正典锁定')
   }
 
@@ -2246,28 +2240,19 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       createdAt: Date.now()
     }
     const next = await window.inknexus.annotations.upsert(activeProject.rootPath, thread)
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
     toast.success('批注已保存，可点击「回传主控按批注修改」调度修订')
   }
 
   const handleEmbeddedAcceptProposal = async (finalText: string) => {
     if (!activeProject || !activeTab) return
-    await window.inknexus.snapshots.create(
-      activeProject.rootPath,
-      activeTab.relPath,
-      activeTab.content,
-      'ai-before-apply',
-      '采纳 AI 修订对比前自动快照'
-    )
-    await window.inknexus.projects.writeFile(
-      activeProject.rootPath,
-      activeTab.relPath,
-      finalText,
-      false
-    )
-    updateTabContent(activeTab.relPath, finalText, true)
-    setPendingProposal(null)
-    toast.success('已应用修订并自动存档前版快照')
+    try {
+      await applyEditorRevision(activeProject, activeTab.relPath, finalText)
+      toast.success('已应用修订并自动存档前版快照')
+    } catch (err) {
+      reportSaveError(err)
+    }
   }
 
   const handleEmbeddedExportAssets = async (params: {
@@ -2333,7 +2318,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   const activeStreamingStartedAt = streamMatchesActive ? streamingStartedAt : null
   const activeStreamingStepStartedAt = streamMatchesActive ? streamingStepStartedAt : null
 
-  const isWorking = isGeneratingForActive || sendingTurn || cardBusy || workingMembers.length > 0
+  const isWorking = isGeneratingForActive || sendingTurn || cardBusy || productionBusy || workingMembers.length > 0
   const isCreatingInSession =
     isWorking ||
     Boolean(activeSession?.liveWorkflowSteps?.length) ||
@@ -2438,7 +2423,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     if (prevSessionId !== currSessionId) {
       return
     }
-    if (wasWorking && !isWorking && !stoppedManuallyRef.current && activeSession && queuedMessages.length > 0) {
+    if (wasWorking && !isWorking && activeSession && !stoppedManuallyRef.current.has(activeSession.id) && queuedMessages.length > 0) {
       const { swarmBoard } = getDshBridge()
       if (!swarmBoard?.consumeQueuedMessage) return
       void swarmBoard
@@ -2488,8 +2473,8 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
   )
 
   const handleStopAllWorkflow = async () => {
-    stoppedManuallyRef.current = true
     const targetSid = activeSession?.id
+    if (targetSid) stoppedManuallyRef.current.add(targetSid)
     const { swarmBoard } = getDshBridge()
     if (activeSession && swarmBoard?.stopAll) {
       try {
@@ -2501,9 +2486,9 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     } else if (activeSession) {
       void handleInterruptMember('coordinator')
     }
-    setSendingTurnSessionId((prev) => (!targetSid || prev === targetSid ? null : prev))
-    setCardBusySessionId((prev) => (!targetSid || prev === targetSid ? null : prev))
-    clearStreamingState()
+    turns.clear(targetSid)
+    cards.clear(targetSid)
+    if (useStudioStore.getState().streamingSessionId === targetSid) clearStreamingState()
     toast.info('已暂停当前全部协作任务与计时器')
   }
   const activePolicy = activeSession?.permission ?? DEFAULT_PERMISSION
@@ -2627,14 +2612,9 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
     }
     if (wasEmbeddedLockedRef.current && activeProject && activeTabRelPath) {
       wasEmbeddedLockedRef.current = false
-      void window.inknexus.projects
-        .readFile(activeProject.rootPath, activeTabRelPath)
-        .then(({ content }) => {
-          updateTabContent(activeTabRelPath, content, true)
-        })
-        .catch(() => {})
+      void reloadEditorFile(activeProject, activeTabRelPath).catch(reportSaveError)
     }
-  }, [embeddedAgentLock.locked, activeProject, activeTabRelPath, updateTabContent])
+  }, [embeddedAgentLock.locked, activeProject, activeTabRelPath])
 
   useEffect(() => {
     if (!pendingShelfLaunch) return
@@ -2646,6 +2626,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
       if (sessionsApi?.create) {
         newSess = await sessionsApi.create({
           title: launch.title,
+          initialProjectRoots: launch.projectRoots,
           mode,
           subTemplate,
           targetWordCount,
@@ -2655,15 +2636,6 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
           proseReviewTiming: composerProseTiming,
           selection: agentSelection
         })
-        if (launch.projectRoots && launch.projectRoots.length > 0 && sessionsApi.updatePermission) {
-          const merged = Array.from(
-            new Set([...(newSess.permission.allowedProjectRoots ?? []), ...launch.projectRoots])
-          )
-          newSess = await sessionsApi.updatePermission(newSess.id, {
-            ...newSess.permission,
-            allowedProjectRoots: merged
-          })
-        }
         upsertAgentSession(newSess)
         setActiveAgentSessionId(newSess.id)
       }
@@ -2672,7 +2644,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
         targetSession: newSess ?? undefined
       })
     }
-    void runLaunch()
+    void runLaunch().catch((error) => toast.error(`打开归档会话失败，${error instanceof Error ? error.message : String(error)}`))
   }, [pendingShelfLaunch])
 
   const initialSpecMemo = useMemo<CreationSpecSnapshot>(
@@ -2780,11 +2752,11 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                 if (selectionPopup) setSelectionPopup(null)
               }}
               className={`flex-1 overflow-y-auto px-5 pb-4 ${
-                rightCollapsed && (messages.length > 0 || isGenerating) ? 'pt-12' : 'pt-4'
+                rightCollapsed && (messages.length > 0 || isGeneratingForActive) ? 'pt-12' : 'pt-4'
               }`}
             >
               <div className="mx-auto flex min-h-full max-w-3xl flex-col space-y-4">
-                {messages.length === 0 && !isGenerating ? (
+                {messages.length === 0 && !isGeneratingForActive ? (
                   <div className="flex flex-1 flex-col items-center justify-between pt-6 pb-2">
                     <div className="h-4 shrink-0" />
 
@@ -3065,7 +3037,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                             {msg.confirmCard && (
                               <ConfirmPlanCard
                                 payload={msg.confirmCard}
-                                busy={cardBusy}
+                                busy={cardBusy || productionBusy || Boolean(activeSession && activeSession.projectRoots.length > 1 && !activeSession.activeProjectRoot)}
                                 onConfirm={handleConfirmPlan}
                               />
                             )}
@@ -3193,7 +3165,7 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                                 <button
                                   type="button"
                                   data-testid="msg-edit-btn"
-                                  disabled={isGenerating || sendingTurn}
+                                  disabled={isGeneratingForActive || sendingTurn}
                                   onClick={() => handleStartEdit(msg)}
                                   className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition hover:bg-surface-raised hover:text-accent disabled:opacity-40"
                                 >
@@ -3872,6 +3844,9 @@ export const AgentHomePage: React.FC<AgentHomePageProps> = ({ onLaunchProject })
                   </div>
                 )}
 
+                {activeSession && activeSession.projectRoots.length > 1 && (
+                  <SessionTargetPicker sessionId={activeSession.id} disabled={isWorking} />
+                )}
                 {/* Quote Reply Banner */}
                 {replyingTo && (
                   <div

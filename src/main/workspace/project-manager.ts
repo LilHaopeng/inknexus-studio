@@ -1,7 +1,11 @@
 import fs from 'fs'
+import { randomUUID } from 'crypto'
+import { stripAgentMarkupPreservingMarkdown } from '../../shared/agent-markup-filter'
 import path from 'path'
 import chokidar, { type FSWatcher } from 'chokidar'
+import { countSubstantiveBodyChars, scanExportableAssets } from './project-export'
 import type {
+  AgentSessionRecord,
   AssetNode,
   CreationMode,
   ProjectCategory,
@@ -10,21 +14,37 @@ import type {
   SemanticCategory,
   SubTemplateId
 } from '@shared/types'
-import { AppDataStore, copyDirRecursiveSync, hashProjectId } from '../storage/appdata-store'
-
-function moveDirSafeSync(src: string, dest: string): void {
-  try {
-    fs.renameSync(src, dest)
-  } catch {
-    copyDirRecursiveSync(src, dest)
-    fs.rmSync(src, { recursive: true, force: true })
-  }
-}
+import { AppDataStore, hashProjectId } from '../storage/appdata-store'
+import { movedSession, sameProject } from '../storage/project-move'
+import { getBookScheduler } from '../swarm/book-scheduler'
+import { isFinished } from '../swarm/queue-history'
 
 export const CATEGORY_FOLDER_MAP: Record<Exclude<ProjectCategory, 'unclassified'>, string> = {
   'long-novel': '长文小说',
   'short-webnovel': '短篇网文',
   'drama-script': 'AI剧本'
+}
+
+/** Reserving the final directory is the collision check, including simultaneous confirmations. */
+export function reserveProjectDirectory(parent: string, title: string): string {
+  const name = title.trim().replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || '未命名作品'
+  fs.mkdirSync(parent, { recursive: true })
+  for (let n = 1; ; n++) {
+    const root = path.join(parent, n === 1 ? name : name + '（' + n + '）')
+    try {
+      fs.mkdirSync(root)
+      return root
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+    }
+  }
+}
+
+export interface WriteOptions {
+  /** null requires a new file. A string must still match the editor or model's input. */
+  expectedContent?: string | null
+  snapshot?: { source: 'manual' | 'ai-before-apply' | 'auto' | 'restore-backup'; summary: string }
+  automated?: boolean
 }
 
 export function detectCategoryFromPath(workspaceRoot: string, projectRoot: string): ProjectCategory {
@@ -45,10 +65,6 @@ const IGNORED_ROOT_DIRS = new Set([
   '扫榜'
 ])
 
-function countChineseChars(text: string): number {
-  const clean = text.replace(/\s+/g, '')
-  return clean.length
-}
 
 function classifyCategory(relPath: string): SemanticCategory {
   const norm = relPath.replace(/\\/g, '/').toLowerCase()
@@ -89,7 +105,7 @@ export class ProjectManager {
         return cached.count
       }
       const txt = fs.readFileSync(absPath, 'utf8')
-      const count = countChineseChars(txt)
+      const count = countSubstantiveBodyChars(txt)
       if (this.fileWordCountCache.size >= 4000) {
         this.fileWordCountCache.clear()
       }
@@ -170,29 +186,17 @@ export class ProjectManager {
     let wordCount = 0
     let latestMtime = 0
 
-    const walk = (dir: string, depth: number) => {
-      if (depth > 3 || !fs.existsSync(dir)) return
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name.startsWith('.')) continue
-        const full = path.join(dir, entry.name)
-        if (entry.isDirectory()) {
-          if (entry.name === '交付' || entry.name === '版本') continue
-          walk(full, depth + 1)
-        } else if (entry.isFile() && (entry.name.endsWith('.md') || entry.name.endsWith('.txt'))) {
-          const stat = fs.statSync(full)
-          if (stat.mtimeMs > latestMtime) latestMtime = stat.mtimeMs
-          const rel = path.relative(projectRoot, full).replace(/\\/g, '/')
-          if (rel.startsWith('正文/') || rel.startsWith('剧本/') || /第\d+[章节集]/.test(entry.name)) {
-            if (!entry.name.includes('声口卡') && !entry.name.includes('写作状态')) {
-              chapterCount++
-              wordCount += this.countFileChineseCharsCached(full, stat)
-            }
-          }
-        }
+    for (const file of scanExportableAssets(projectRoot)) {
+      const stat = fs.statSync(file.absPath, { throwIfNoEntry: false })
+      if (!stat) continue
+      latestMtime = Math.max(latestMtime, stat.mtimeMs)
+      if (file.category !== 'prose') continue
+      const chars = this.countFileChineseCharsCached(file.absPath, stat)
+      if (chars > 0) {
+        chapterCount++
+        wordCount += chars
       }
     }
-
-    walk(projectRoot, 0)
     const id = hashProjectId(projectRoot)
     const summary: ProjectSummary = {
       id,
@@ -268,15 +272,14 @@ export class ProjectManager {
     mode: CreationMode
     subTemplate?: SubTemplateId
   }): { summary: ProjectSummary; entryRelPath: string } {
-    const safeTitle = params.title.trim().replace(/[\\/:*?"<>|]/g, '_') || '未命名作品'
     const catFolder = CATEGORY_FOLDER_MAP[params.mode]
     const useCategoryDir =
       fs.existsSync(path.join(params.parentDir, catFolder)) ||
       fs.existsSync(path.join(params.parentDir, '未分类')) ||
       path.basename(params.parentDir).toLowerCase() === 'inknexus'
     const baseDir = useCategoryDir ? path.join(params.parentDir, catFolder) : params.parentDir
-    const projectRoot = path.join(baseDir, safeTitle)
-    fs.mkdirSync(projectRoot, { recursive: true })
+    const projectRoot = reserveProjectDirectory(baseDir, params.title)
+    const safeTitle = path.basename(projectRoot)
 
     let entryRelPath = '大纲/00_故事DNA.md'
 
@@ -286,14 +289,14 @@ export class ProjectManager {
       fs.writeFileSync(
         path.join(projectRoot, '00_脑洞与节拍.md'),
         `# 《${safeTitle}》脑洞与节拍卡\n\n- **体量模板**：${params.subTemplate === 'short-microdrama' ? 'microdrama (2-5万字)' : 'flash (1-3万字)'}\n- **核心脑洞规则**：[待填写]\n- **规则约束/漏洞**：[待填写]\n- **单篇声口切片（200-300字）**：[试写定调后固化]\n\n## 爽感叠加节拍表\n\n| 节次 | 核心冲突 | 爽点维度 | 钩子 |\n|---|---|---|---|\n| 第1节 | 开篇入局 | | |\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
       fs.writeFileSync(
         path.join(projectRoot, '01_轻量状态.md'),
         `# 《${safeTitle}》轻量状态卡\n\n- 当前进度：立项待试写\n- 已明牌线索：\n- 人物当前状态：\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
-      fs.writeFileSync(path.join(projectRoot, '正文', '01_第一节_开篇.md'), `# 第一节\n\n`, 'utf8')
+      fs.writeFileSync(path.join(projectRoot, '正文', '01_第一节_开篇.md'), `# 第一节\n\n`, { encoding: 'utf8', flag: 'wx' })
       entryRelPath = '00_脑洞与节拍.md'
     } else if (params.mode === 'drama-script') {
       fs.mkdirSync(path.join(projectRoot, '剧本'), { recursive: true })
@@ -307,14 +310,14 @@ export class ProjectManager {
       fs.writeFileSync(
         path.join(projectRoot, '00_季播总案与资产表.md'),
         `# 《${safeTitle}》季播总案与控算力资产表\n\n- **剧种模板**：${genre}\n- **红果 40× 合规红线**：单集旁白/OS 占比 ≤ 20%，以角色口型对白推进\n\n## 固定资产槽位\n- \`@CHAR-01\` 主角：[外貌锚点]\n- \`@LOC-01\` 核心场景：[空间锚点]\n- \`@VOICE-01\` 主角声线：[音色/语速]\n\n## 单剧声口切片\n[待定调]\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
       fs.writeFileSync(
         path.join(projectRoot, '01_分集卡点纲.md'),
         `# 《${safeTitle}》分集卡点纲\n\n## 黄金第 1 集（60-90秒）\n- 前 3 秒开屏钩子：\n- 情绪转折：\n- 集末硬卡点：\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
-      fs.writeFileSync(path.join(projectRoot, '剧本', '第001集_开篇.md'), `# 第001集\n\n`, 'utf8')
+      fs.writeFileSync(path.join(projectRoot, '剧本', '第001集_开篇.md'), `# 第001集\n\n`, { encoding: 'utf8', flag: 'wx' })
       entryRelPath = '00_季播总案与资产表.md'
     } else {
       for (const dir of ['设定/世界观', '大纲/故事弧', '大纲/剧情段', '正文', '追踪', '交付']) {
@@ -323,22 +326,22 @@ export class ProjectManager {
       fs.writeFileSync(
         path.join(projectRoot, '大纲', '00_故事DNA.md'),
         `# 《${safeTitle}》Story DNA\n\n- **创作初衷**：[待填写]\n- **核心期待场面**：[待填写]\n- **百字核心故事**：[待填写]\n- **核心追读问题**：[待填写]\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
       fs.writeFileSync(
         path.join(projectRoot, '大纲', '01_故事架构.md'),
         `# 《${safeTitle}》故事架构\n\n## 五轨推进总表\n- Plot 主线：\n- Character 人物弧：\n- Conflict 核心冲突：\n- Information 信息差：\n- Theme 主题：\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
       fs.writeFileSync(
         path.join(projectRoot, '正文', '00_文风与声口卡.md'),
         `# 《${safeTitle}》文风与声口卡\n\n- **叙事声口**：[待定调]\n- **定调原文切片（150-250字）**：[试写确认后填入]\n`,
-        'utf8'
+        { encoding: 'utf8', flag: 'wx' }
       )
-      fs.writeFileSync(path.join(projectRoot, '追踪', '角色状态.md'), `# 角色状态台账\n\n`, 'utf8')
-      fs.writeFileSync(path.join(projectRoot, '追踪', '章节交接.md'), `# 章节交接卡\n\n`, 'utf8')
-      fs.writeFileSync(path.join(projectRoot, '追踪', '伏笔.md'), `# 伏笔台账\n\n`, 'utf8')
-      fs.writeFileSync(path.join(projectRoot, '正文', '第001章_序幕.md'), `# 第001章 序幕\n\n`, 'utf8')
+      fs.writeFileSync(path.join(projectRoot, '追踪', '角色状态.md'), `# 角色状态台账\n\n`, { encoding: 'utf8', flag: 'wx' })
+      fs.writeFileSync(path.join(projectRoot, '追踪', '章节交接.md'), `# 章节交接卡\n\n`, { encoding: 'utf8', flag: 'wx' })
+      fs.writeFileSync(path.join(projectRoot, '追踪', '伏笔.md'), `# 伏笔台账\n\n`, { encoding: 'utf8', flag: 'wx' })
+      fs.writeFileSync(path.join(projectRoot, '正文', '第001章_序幕.md'), `# 第001章 序幕\n\n`, { encoding: 'utf8', flag: 'wx' })
       entryRelPath = '大纲/00_故事DNA.md'
     }
 
@@ -351,7 +354,8 @@ export class ProjectManager {
   classifyAndMoveProject(
     workspaceRoot: string,
     projectRoot: string,
-    targetCategory: Exclude<ProjectCategory, 'unclassified'>
+    targetCategory: Exclude<ProjectCategory, 'unclassified'>,
+    onSessionMoved?: (session: AgentSessionRecord) => void
   ): ProjectSummary {
     const resolvedWs = path.resolve(workspaceRoot)
     const resolvedSrc = path.resolve(projectRoot)
@@ -365,12 +369,33 @@ export class ProjectManager {
     const baseName = path.basename(resolvedSrc)
     let destRoot = path.join(destParent, baseName)
     let idx = 2
-    while (fs.existsSync(destRoot) && destRoot.toLowerCase() !== resolvedSrc.toLowerCase()) {
-      destRoot = path.join(destParent, `${baseName}_${idx++}`)
+    while ((fs.existsSync(destRoot) || this.store.hasProjectData(destRoot)) && !sameProject(destRoot, resolvedSrc)) {
+      destRoot = path.join(destParent, baseName + '_' + idx++)
     }
-    if (destRoot.toLowerCase() !== resolvedSrc.toLowerCase()) {
-      moveDirSafeSync(resolvedSrc, destRoot)
-      this.store.migrateProjectDir(resolvedSrc, destRoot)
+    if (!sameProject(destRoot, resolvedSrc)) {
+      if (
+        getBookScheduler(this.store).isBusy(resolvedSrc) ||
+        this.store.getSwarmJobs().some((job) => sameProject(job.config.projectRoot, resolvedSrc) && !isFinished(job))
+      ) throw new Error('作品仍有未完成的任务，请完成或取消任务后再归类。')
+      const changes = this.store.listAgentSessions().flatMap((before) => {
+        const after = movedSession(before, resolvedSrc, destRoot)
+        return after ? [{ before, after }] : []
+      })
+      // Both directories are under the same workspace. Never merge into an existing book on a rename failure.
+      fs.renameSync(resolvedSrc, destRoot)
+      const written: AgentSessionRecord[] = []
+      try {
+        for (const { before, after } of changes) {
+          this.store.saveAgentSession(after)
+          written.push(before)
+        }
+        this.store.migrateProjectDir(resolvedSrc, destRoot)
+      } catch (err) {
+        fs.renameSync(destRoot, resolvedSrc)
+        for (const before of written) this.store.saveAgentSession(before)
+        throw err
+      }
+      for (const { after } of changes) onSessionMoved?.(after)
     }
     return this.buildSummary(destRoot, undefined, resolvedWs)
   }
@@ -398,22 +423,45 @@ export class ProjectManager {
     return { content, mtimeMs }
   }
 
-  writeFile(projectRoot: string, relPath: string, content: string): { mtimeMs: number } {
-    const locks = new Set(this.store.listCanonLocks(projectRoot))
-    if (locks.has(relPath)) {
-      throw new Error(`正典文件已锁定（${relPath}），请先解除锁定或走变更确认后再写入。`)
-    }
+  isCanonLocked(projectRoot: string, relPath: string): boolean {
+    const key = path.resolve(projectRoot, relPath).toLowerCase()
+    return this.store.listCanonLocks(projectRoot).some((lock) => path.resolve(projectRoot, lock).toLowerCase() === key)
+  }
+
+  writeFile(projectRoot: string, relPath: string, content: string, options: WriteOptions = {}): { mtimeMs: number } {
     const abs = this.assertInsideProject(projectRoot, relPath)
+    if (this.isCanonLocked(projectRoot, relPath)) {
+      throw new Error('正典文件已锁定（' + relPath + '），请先解除锁定或走变更确认后再写入。')
+    }
+    if (options.automated && !stripAgentMarkupPreservingMarkdown(content).trim()) throw new Error('AI 返回空内容，已保留原稿。')
+    const original = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null
+    const conflict = () => new Error('文件已被修改或移走，未覆盖磁盘内容。请另存草稿后核对：' + relPath)
+    if (options.expectedContent !== undefined && options.expectedContent !== original) throw conflict()
+    if (content === original) return { mtimeMs: fs.statSync(abs).mtimeMs }
     fs.mkdirSync(path.dirname(abs), { recursive: true })
-    fs.writeFileSync(abs, content, 'utf8')
+    if (original === null) {
+      fs.writeFileSync(abs, content, { encoding: 'utf8', flag: 'wx' })
+    } else {
+      // Backup failures must abort replacement, including automatic scaffold updates.
+      const backup = options.snapshot ?? (options.automated ? { source: 'ai-before-apply' as const, summary: '自动写入前备份' } : null)
+      if (backup) this.store.createSnapshot(projectRoot, abs, original, backup.source, backup.summary)
+      const temp = path.join(path.dirname(abs), '.inknexus-' + randomUUID() + '.tmp')
+      try {
+        fs.writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx' })
+        if (!fs.existsSync(abs) || fs.readFileSync(abs, 'utf8') !== original) throw conflict()
+        fs.renameSync(temp, abs)
+      } finally {
+        if (fs.existsSync(temp)) fs.unlinkSync(temp)
+      }
+    }
+    this.fileWordCountCache.delete(abs.toLowerCase())
     return { mtimeMs: fs.statSync(abs).mtimeMs }
   }
 
   createFile(projectRoot: string, relPath: string, initialContent = ''): void {
     const abs = this.assertInsideProject(projectRoot, relPath)
     if (fs.existsSync(abs)) throw new Error(`文件已存在：${relPath}`)
-    fs.mkdirSync(path.dirname(abs), { recursive: true })
-    fs.writeFileSync(abs, initialContent, 'utf8')
+    this.writeFile(projectRoot, relPath, initialContent, { expectedContent: null })
   }
 
   watchProject(projectRoot: string, onChange: (relPath: string) => void): void {

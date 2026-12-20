@@ -18,7 +18,20 @@ import type {
 } from '@shared/types'
 import { AppDataStore, copyDirRecursiveSync } from '../storage/appdata-store'
 import { buildPythonEnvWithDeps, findRealPythonAsync } from '../installer/windows-env-setup'
-import { CATEGORY_FOLDER_MAP, ProjectManager } from './project-manager'
+import { CATEGORY_FOLDER_MAP, ProjectManager, reserveProjectDirectory } from './project-manager'
+
+// Old archives could contain an absolute path from another PC. Match the longest
+// existing suffix so a repeated filename in a different volume is not mistaken for it.
+function importedAnnotationPath(root: string, filePath: string): string {
+  const clean = filePath.replace(/\\/g, '/')
+  if (!path.win32.isAbsolute(clean)) return clean
+  const parts = clean.split('/').filter((p) => p && p !== '..' && p !== '.' && !p.includes(':'))
+  for (let i = 0; i < parts.length; i++) {
+    const rel = parts.slice(i).join('/')
+    if (fs.existsSync(path.join(root, rel))) return rel
+  }
+  return clean
+}
 
 const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-' })
 
@@ -465,16 +478,7 @@ export class ImporterService {
       const preview = await this.previewProjectZip(item.filePath)
       const rawTitle = (item.detectedNovelTitle || preview.suggestedTitle || '导入作品').trim()
       const safeTitle = rawTitle.replace(/[\\/:*?"<>|]/g, '_') || '导入作品'
-      let targetRoot = path.resolve(unclassifiedRoot, safeTitle)
-      if (!targetRoot.startsWith(resolvedWs + path.sep)) {
-        throw new Error('安全拦截：归档目标路径越出工作区')
-      }
-      if (fs.existsSync(targetRoot)) {
-        let idx = 2
-        while (fs.existsSync(path.resolve(unclassifiedRoot, `${safeTitle}_${idx}`))) idx++
-        targetRoot = path.resolve(unclassifiedRoot, `${safeTitle}_${idx}`)
-      }
-      fs.mkdirSync(targetRoot, { recursive: true })
+      const targetRoot = reserveProjectDirectory(unclassifiedRoot, safeTitle)
 
       const zip = await JSZip.loadAsync(fs.readFileSync(item.filePath))
       const rawEntries = Object.keys(zip.files).filter(
@@ -516,8 +520,7 @@ export class ImporterService {
         }
         for (const ann of restoredMeta.annotations ?? []) {
           if (ann && typeof ann.id === 'string' && typeof ann.filePath === 'string') {
-            const relPart = path.isAbsolute(ann.filePath) ? path.basename(ann.filePath) : ann.filePath
-            activeStore.upsertAnnotation(targetRoot, { ...ann, filePath: path.resolve(targetRoot, relPart) })
+            activeStore.upsertAnnotation(targetRoot, { ...ann, filePath: importedAnnotationPath(targetRoot, ann.filePath) })
           }
         }
       }
@@ -550,15 +553,8 @@ export class ImporterService {
     }
 
     for (const [title, group] of looseGroups.entries()) {
-      const safeTitle = title.replace(/[\\/:*?"<>|]/g, '_') || '未命名导入作品'
-      let targetRoot = path.resolve(unclassifiedRoot, safeTitle)
-      if (!targetRoot.startsWith(resolvedWs + path.sep)) {
-        throw new Error('安全拦截：归档目标路径越出工作区')
-      }
-      if (!fs.existsSync(targetRoot)) {
-        fs.mkdirSync(targetRoot, { recursive: true })
-        fs.mkdirSync(path.join(targetRoot, '正文'), { recursive: true })
-      }
+      const targetRoot = reserveProjectDirectory(unclassifiedRoot, title || '未命名导入作品')
+      fs.mkdirSync(path.join(targetRoot, '正文'))
       for (const f of group) {
         const stem = path.basename(f.fileName, path.extname(f.fileName)).replace(/[\\/:*?"<>|]/g, '_') || '素材'
         const subFolder =
@@ -576,7 +572,7 @@ export class ImporterService {
         while (fs.existsSync(destFile)) {
           destFile = path.join(destDir, `${stem}_${idx++}.md`)
         }
-        fs.writeFileSync(destFile, f.markdownContent || '', 'utf8')
+        fs.writeFileSync(destFile, f.markdownContent || '', { encoding: 'utf8', flag: 'wx' })
       }
       const summary = this.projectManager.buildSummary(
         targetRoot,
@@ -701,8 +697,8 @@ export class ImporterService {
     const categoryDir = path.join(resolvedWs, catFolder)
     fs.mkdirSync(categoryDir, { recursive: true })
 
-    let targetRoot = path.resolve(categoryDir, safeTitle)
-    if (!targetRoot.startsWith(resolvedWs + path.sep)) {
+    const originalRoot = path.resolve(categoryDir, safeTitle)
+    if (!originalRoot.startsWith(categoryDir + path.sep)) {
       throw new Error('安全拦截：目标工程路径越出工作区')
     }
 
@@ -712,20 +708,12 @@ export class ImporterService {
       backupDir = path.join(backupsBase, `${safeTitle}_${Date.now()}`)
       fs.mkdirSync(backupDir, { recursive: true })
       fs.copyFileSync(params.zipPath, path.join(backupDir, path.basename(params.zipPath)))
-      if (fs.existsSync(targetRoot)) {
-        copyDirRecursiveSync(targetRoot, path.join(backupDir, 'previous-project'))
+      if (fs.existsSync(originalRoot)) {
+        copyDirRecursiveSync(originalRoot, path.join(backupDir, 'previous-project'))
       }
     }
 
-    if (fs.existsSync(targetRoot) && !params.backupOriginal) {
-      let idx = 2
-      while (fs.existsSync(path.resolve(categoryDir, `${safeTitle}_${idx}`))) {
-        idx++
-      }
-      targetRoot = path.resolve(categoryDir, `${safeTitle}_${idx}`)
-    }
-
-    fs.mkdirSync(targetRoot, { recursive: true })
+    const targetRoot = reserveProjectDirectory(categoryDir, safeTitle)
 
     const zip = await JSZip.loadAsync(fs.readFileSync(params.zipPath))
     const rawEntries = Object.keys(zip.files).filter(
@@ -779,10 +767,9 @@ export class ImporterService {
       if (Array.isArray(restoredMeta.annotations)) {
         for (const ann of restoredMeta.annotations) {
           if (ann && typeof ann.id === 'string' && typeof ann.filePath === 'string') {
-            const relPart = path.isAbsolute(ann.filePath) ? path.basename(ann.filePath) : ann.filePath
             activeStore.upsertAnnotation(targetRoot, {
               ...ann,
-              filePath: path.resolve(targetRoot, relPart)
+              filePath: importedAnnotationPath(targetRoot, ann.filePath)
             })
           }
         }
@@ -791,7 +778,7 @@ export class ImporterService {
 
     const summary = this.projectManager.buildSummary(targetRoot, {
       id: '',
-      title: safeTitle,
+      title: path.basename(targetRoot),
       rootPath: targetRoot,
       mode,
       category: mode,

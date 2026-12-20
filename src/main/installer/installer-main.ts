@@ -6,6 +6,7 @@ import { createRequire } from 'module'
 import os from 'os'
 import path from 'path'
 import { prepareWindowsEnvironment } from './windows-env-setup'
+import { APP_VERSION } from '@shared/app-version'
 
 function getRawFs(): typeof nodeFs {
   const modName = 'original-fs'
@@ -203,7 +204,7 @@ export function resolvePayloadDir(argv: string[]): string {
 }
 
 export async function detectExistingInstall(
-  installerVersion = '2.0.0',
+  installerVersion = APP_VERSION,
   appDataRoot: string = getAppDataInstallRoot()
 ): Promise<ExistingInstallInfo> {
   const candidates: Array<{ dir: string; hintVersion?: string }> = []
@@ -661,7 +662,7 @@ export function cleanupPreviousVersionArtifacts(params: {
 
 export async function performInstall(opts: PerformInstallOptions): Promise<{ installDir: string; installedExe: string }> {
   const emit = opts.onProgress ?? (() => {})
-  const version = opts.appVersion || '2.0.0'
+  const version = opts.appVersion || APP_VERSION
   const cleanInstallDir = path.resolve(opts.installDir)
 
   const prevDirsToClean: string[] = []
@@ -1038,7 +1039,7 @@ export async function performInstall(opts: PerformInstallOptions): Promise<{ ins
 export async function runInstallerMode(): Promise<void> {
   const argv = process.argv
   const payloadDir = resolvePayloadDir(argv)
-  const installerVersion = app.getVersion() || '2.0.0'
+  const installerVersion = app.getVersion() || APP_VERSION
   const silent = argv.includes('--silent')
   const skipSystemRegistration = argv.includes('--skip-system-registration')
   const explicitDir = getArgValue(argv, '--install-dir')
@@ -1063,7 +1064,7 @@ export async function runInstallerMode(): Promise<void> {
         createStartMenuShortcut: !skipSystemRegistration,
         launchOnStartup: false,
         skipSystemRegistration,
-        appVersion: app.getVersion() || '2.0.0'
+        appVersion: installerVersion
       })
       app.exit(0)
     } catch (err) {

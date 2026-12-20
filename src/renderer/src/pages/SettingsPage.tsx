@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { APP_VERSION } from '@shared/app-version'
 import { toast } from 'sonner'
 import type {
   AgentBackendInfo,
@@ -2009,7 +2010,7 @@ export const SettingsPage: React.FC<{
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="space-y-1">
                     <div className="text-sm font-semibold text-text-primary">
-                      墨枢 InkNexus Studio v{appInfo.version === '1.0.2' ? '2.0.0' : appInfo.version || '2.0.0'}
+                      墨枢 InkNexus Studio v{appInfo.version || APP_VERSION}
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
                       <span>开源作者：</span>
@@ -2223,7 +2224,7 @@ export const SettingsPage: React.FC<{
               <h1 className="text-xl font-bold text-text-primary">开源许可声明</h1>
               <div className="glass-card border-accent/30 bg-accent-soft/20 p-4 text-xs leading-relaxed text-text-secondary">
                 <div className="font-semibold text-text-primary">
-                  InkNexus v{appInfo.version === '1.0.2' ? '2.0.0' : appInfo.version || '2.0.0'} · 开源组件致谢
+                  InkNexus v{appInfo.version || APP_VERSION} · 开源组件致谢
                 </div>
                 <p className="mt-1">
                   墨枢 InkNexus Studio 多 Agent 创作内核与工作区守护借鉴并集成了{' '}
@@ -2243,7 +2244,7 @@ export const SettingsPage: React.FC<{
           )}
 
           <footer className="border-t border-border/60 pt-4 text-center text-xs text-text-muted">
-            InkNexus v{appInfo.version === '1.0.2' ? '2.0.0' : appInfo.version || '2.0.0'} · Powered by DeepSeek Harness (MIT License)
+            InkNexus v{appInfo.version || APP_VERSION} · Powered by DeepSeek Harness (MIT License)
           </footer>
         </div>
       </div>

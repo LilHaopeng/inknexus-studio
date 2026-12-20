@@ -2,17 +2,17 @@
 SilentInstall silent
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-Name "墨枢 InkNexus Studio 2.2.0"
-Caption "墨枢 InkNexus Studio 2.2.0 安装程序"
+Name "墨枢 InkNexus Studio ${APP_VERSION}"
+Caption "墨枢 InkNexus Studio ${APP_VERSION} 安装程序"
 Icon "icon.ico"
-OutFile "..\dist\墨枢 InkNexus Studio Setup 2.2.0.exe"
+OutFile "..\dist\墨枢 InkNexus Studio Setup ${APP_VERSION}.exe"
 
-VIProductVersion "2.2.0.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "墨枢 InkNexus Studio"
 VIAddVersionKey "CompanyName" "LilHaopeng"
 VIAddVersionKey "FileDescription" "墨枢 InkNexus Studio 安装程序"
-VIAddVersionKey "FileVersion" "2.2.0.0"
-VIAddVersionKey "ProductVersion" "2.2.0"
+VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 LilHaopeng (MIT License)"
 
 !include "FileFunc.nsh"

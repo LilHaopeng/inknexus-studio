@@ -2,6 +2,8 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import JSZip from 'jszip'
+import { AppDataStore } from '../src/main/storage/appdata-store'
+import { ProjectManager } from '../src/main/workspace/project-manager'
 import { afterEach, describe, expect, it } from 'vitest'
 import { countSubstantiveBodyChars, selectDeliverableAssets } from '../src/main/workspace/project-export'
 import {
@@ -67,6 +69,7 @@ describe('project scaffold sync & placeholder filtering', () => {
     fs.writeFileSync(path.join(root, '规划', 'plan.md'), planText, 'utf8')
 
     const planSynced = syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: root,
       title: '测试钓王',
       mode: 'long-novel',
@@ -117,6 +120,7 @@ describe('project scaffold sync & placeholder filtering', () => {
     fs.writeFileSync(path.join(root, '大纲', '01_故事架构.md'), outlineText, 'utf8')
 
     const outlineSynced = syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: root,
       title: '测试钓王',
       mode: 'long-novel',
@@ -148,6 +152,7 @@ describe('project scaffold sync & placeholder filtering', () => {
       '# 第 1 章：骑小牛赴沿河宗\n\n清晨水雾未散，何渊跨上小牛电动车驶入沿河宗停泊坪，身旁胖师傅早已架起五米四超硬巨物竿，笑呵呵递来一根烟：“老弟，开钓前先搞一根？”话音刚落，河心鱼星炸裂，十斤大青鱼悍然咬钩。'
     fs.writeFileSync(path.join(root, '正文', '第001章_序幕.md'), chapterOne, 'utf8')
     syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: root,
       title: '测试钓王',
       mode: 'long-novel',
@@ -177,6 +182,7 @@ describe('project scaffold sync & placeholder filtering', () => {
     )
 
     const updated = syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: root,
       title: '手写设定',
       mode: 'long-novel',
@@ -207,6 +213,7 @@ describe('project scaffold sync & placeholder filtering', () => {
     expect(isScaffoldPlaceholderContent(fs.readFileSync(path.join(shortRoot, '01_轻量状态.md'), 'utf8'))).toBe(true)
 
     const shortUpdated = syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: shortRoot,
       title: '短篇测试',
       mode: 'short-webnovel',
@@ -225,6 +232,7 @@ describe('project scaffold sync & placeholder filtering', () => {
       'utf8'
     )
     const dramaUpdated = syncProjectScaffoldFiles({
+      projectManager: new ProjectManager(new AppDataStore({ rootDir: makeTempProjectDir('inknexus-sync-store-') })),
       projectRoot: dramaRoot,
       title: '短剧测试',
       mode: 'drama-script',

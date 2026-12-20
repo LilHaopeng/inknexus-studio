@@ -1,4 +1,5 @@
 import fs from 'fs'
+import { randomUUID } from 'crypto'
 import os from 'os'
 import path from 'path'
 import JSZip from 'jszip'
@@ -21,12 +22,64 @@ export interface SelectedDeliverableAssets {
 }
 
 const IGNORED_EXPORT_DIRS = new Set(['.git', 'node_modules', '交付', '版本', '.backups', '.raw-backup'])
+const naturalOrder = new Intl.Collator('zh-CN', { numeric: true })
+const multipliers: Record<string, number> = { 十: 10, 百: 100, 千: 1000 }
+
+/** Decode the numeric part of 第十二卷, 第〇三章 and 001. */
+export function parseStoryOrdinal(raw: string): number {
+  if (!raw) return NaN
+  if (/^\d+$/.test(raw)) return Number(raw)
+  let total = 0
+  let group = 0
+  let digit = 0
+  for (const c of raw.replace(/两/g, '二').replace(/〇/g, '零')) {
+    const value = '零一二三四五六七八九'.indexOf(c)
+    if (value >= 0) digit = digit * 10 + value
+    else if (c === '万') {
+      total += (group + digit || 1) * 10000
+      group = digit = 0
+    } else if (multipliers[c]) {
+      group += (digit || 1) * multipliers[c]
+      digit = 0
+    } else return NaN
+  }
+  return total + group + digit
+}
+
+function sortName(name: string): string {
+  return name.replace(/^(第|卷|分卷)([零〇一二三四五六七八九十百千万两]+)/, (_, prefix: string, n: string) =>
+    prefix + parseStoryOrdinal(n))
+}
+
+/** Each completion card owns a separate immutable output, even within one second. */
+export function uniqueDeliveryFileName(title: string): string {
+  const safeTitle = title.trim().replace(/[\\/:*?"<>|]/g, '_') || '未命名作品'
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-')
+  return `《${safeTitle}》_交付_${stamp}_${randomUUID().slice(0, 8)}.docx`
+}
+
+function writeFreshExport(outputDir: string, name: string, data: string | Buffer): string {
+  const extension = path.extname(name)
+  let output = path.join(outputDir, name)
+  if (fs.existsSync(output)) {
+    output = path.join(outputDir, `${path.basename(name, extension)}_${randomUUID().slice(0, 8)}${extension}`)
+  }
+  fs.writeFileSync(output, data, { flag: 'wx' })
+  return output
+}
 
 function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'other' {
   const norm = relPath.replace(/\\/g, '/').toLowerCase()
   const base = path.basename(norm)
 
-  if (base.includes('声口卡') || base.includes('写作状态')) return 'other'
+  // A chapter title is free text. Directory membership takes priority over title keywords.
+  if (/(?:^|\/)(?:参考资料|资料|参考|素材|追踪|参考文献|参考作品)\//.test(norm)) return 'other'
+  if (/^(?:readme|license)\.(?:txt|md)$/.test(base)) return 'other'
+  if (/^导入声口_/.test(base)) return 'other'
+  if (/^(?:\d+[_-])?(?:文风与声口卡|声口卡|写作状态)(?:[_.-]|$)/.test(base)) return 'other'
+  if (/^(?:正文|剧本)\//.test(norm)) return 'prose'
+  if (/^(?:大纲|阶段细纲)\//.test(norm)) return 'outline'
+  if (!norm.includes('/') && /^第[\d零〇一二三四五六七八九十百千万两]+[章节集回]/.test(base)) return 'prose'
 
   if (
     norm.startsWith('设定/') ||
@@ -37,20 +90,10 @@ function classifyExportFile(relPath: string): 'world' | 'outline' | 'prose' | 'o
   }
 
   if (
-    norm.startsWith('大纲/') ||
-    norm.startsWith('阶段细纲/') ||
     norm === '规划/outlineplan.md' ||
     /大纲|细纲|故事dna|故事架构|脑洞与节拍|季播总案|卡点|伏笔/.test(base)
   ) {
     return 'outline'
-  }
-
-  if (
-    norm.startsWith('正文/') ||
-    norm.startsWith('剧本/') ||
-    /第\d+[章节集回]/.test(base)
-  ) {
-    return 'prose'
   }
 
   return 'other'
@@ -122,15 +165,16 @@ export function isSubstantiveExportFile(absPath: string): boolean {
 
 export function selectDeliverableAssets(
   projectRoot: string,
-  deliveredFiles: string[] = []
+  deliveredFiles: string[] = [],
+  options: { strict?: boolean } = {}
 ): SelectedDeliverableAssets {
   const resolvedRoot = path.resolve(projectRoot)
   const buildEntry = (relRaw: string, absPath: string): (ExportableAssetFile & { wordCount: number }) | null => {
     try {
       if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) return null
       const raw = fs.readFileSync(absPath, 'utf8')
-      if (countSubstantiveBodyChars(raw) <= 0) return null
-      const clean = stripAgentMarkupForDisplay(raw)
+      const wordCount = countSubstantiveBodyChars(raw)
+      if (wordCount <= 0) return null
       const relPath = relRaw.replace(/\\/g, '/')
       const heading = path.basename(absPath).replace(/\.(md|txt)$/i, '')
       return {
@@ -138,7 +182,7 @@ export function selectDeliverableAssets(
         absPath,
         heading,
         category: classifyExportFile(relPath),
-        wordCount: clean.replace(/\s+/g, '').length
+        wordCount
       }
     } catch {
       return null
@@ -190,13 +234,27 @@ export function selectDeliverableAssets(
   const deliveredEntries: Array<ExportableAssetFile & { wordCount: number }> = []
   const seenRel = new Set<string>()
   for (const rel of deliveredFiles) {
-    const normRel = rel.replace(/\\/g, '/').replace(/^\.?\//, '')
-    if (!normRel || seenRel.has(normRel.toLowerCase())) continue
-    const abs = path.resolve(resolvedRoot, ...normRel.split('/'))
-    if (!abs.toLowerCase().startsWith(resolvedRoot.toLowerCase() + path.sep)) continue
+    const abs = path.resolve(resolvedRoot, rel.replace(/\\/g, '/'))
+    const normRel = path.relative(resolvedRoot, abs).replace(/\\/g, '/')
+    if (!normRel || path.isAbsolute(normRel) || normRel.startsWith('../') || normRel === '..' ||
+        seenRel.has(normRel.toLowerCase())) {
+      if (options.strict) throw new Error(`交付路径重复或无效：${rel}`)
+      continue
+    }
     seenRel.add(normRel.toLowerCase())
     const entry = buildEntry(normRel, abs)
     if (entry) deliveredEntries.push(entry)
+    else if (options.strict) throw new Error(`待交付文件缺失、不可读或为空：${normRel}`)
+  }
+
+  // A confirmed batch may be only one chapter of a much larger book. Never substitute
+  // another chapter, mirrored plan or project asset for a missing entry.
+  if (options.strict) {
+    if (!deliveredEntries.length) throw new Error('没有待交付的文件。')
+    const categories = new Set(deliveredEntries.map((item) => item.category))
+    if (categories.has('prose') && categories.size > 1) throw new Error('正文交付清单中混有非正文资料。')
+    const first = deliveredEntries[0].category
+    return { category: categories.size === 1 && first !== 'other' ? first : 'mixed', files: deliveredEntries }
   }
 
   const fromDelivered = pickByPriority(deliveredEntries)
@@ -214,24 +272,24 @@ export function selectDeliverableAssets(
   return { category: 'world', files: [] }
 }
 
-export function scanExportableAssets(projectRoot: string): ExportableAssetFile[] {
+export function scanExportableAssets(projectRoot: string, options: { strict?: boolean } = {}): ExportableAssetFile[] {
   if (!projectRoot || !fs.existsSync(projectRoot)) return []
   const files: ExportableAssetFile[] = []
 
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4 || !fs.existsSync(dir)) return
+  const walk = (dir: string) => {
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
+    } catch (err) {
+      if (options.strict) throw err
       return
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    entries.sort((a, b) => naturalOrder.compare(sortName(a.name), sortName(b.name)))
     for (const entry of entries) {
       if (entry.name.startsWith('.') || IGNORED_EXPORT_DIRS.has(entry.name)) continue
       const absPath = path.join(dir, entry.name)
       if (entry.isDirectory()) {
-        walk(absPath, depth + 1)
+        walk(absPath)
       } else if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
         const relPath = path.relative(projectRoot, absPath).replace(/\\/g, '/')
         const heading = entry.name.replace(/\.(md|txt)$/i, '')
@@ -245,7 +303,7 @@ export function scanExportableAssets(projectRoot: string): ExportableAssetFile[]
     }
   }
 
-  walk(projectRoot, 0)
+  walk(projectRoot)
   return files
 }
 
@@ -426,21 +484,20 @@ export async function exportProjectEnhanced(params: {
 
   if (params.scope === 'project-zip' || params.format === 'zip') {
     const zip = new JSZip()
-    const walkZip = (dir: string, depth: number) => {
-      if (depth > 6 || !fs.existsSync(dir)) return
+    const walkZip = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name.startsWith('.') || IGNORED_EXPORT_DIRS.has(entry.name)) continue
         const abs = path.join(dir, entry.name)
         const rel = path.relative(resolvedRoot, abs).replace(/\\/g, '/')
         if (entry.isDirectory()) {
-          walkZip(abs, depth + 1)
+          walkZip(abs)
         } else if (entry.isFile()) {
           zip.file(rel, fs.readFileSync(abs))
         }
       }
     }
 
-    walkZip(resolvedRoot, 0)
+    walkZip(resolvedRoot)
 
     if (params.store) {
       const annotations = params.store.listAnnotations(resolvedRoot).map((ann) => ({
@@ -466,9 +523,8 @@ export async function exportProjectEnhanced(params: {
       )
     }
 
-    const outZipPath = path.join(deliveryDir, `《${safeTitle}》_完整工程包.zip`)
     const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
-    fs.writeFileSync(outZipPath, zipBuffer)
+    const outZipPath = writeFreshExport(deliveryDir, `《${safeTitle}》_完整工程包.zip`, zipBuffer)
 
     return {
       ok: true,
@@ -483,15 +539,18 @@ export async function exportProjectEnhanced(params: {
   const scopeLabel =
     targetCategory === 'world' ? '世界观设定集' : targetCategory === 'outline' ? '故事大纲' : '全部正文'
 
-  const matchedFiles = scanExportableAssets(resolvedRoot).filter((f) => f.category === targetCategory)
+  const matchedFiles = scanExportableAssets(resolvedRoot, { strict: true }).filter((f) => f.category === targetCategory)
   if (matchedFiles.length === 0) {
     throw new Error(`暂无对应数据：当前作品下没有可导出的${scopeLabel}文件`)
   }
 
-  const sections = matchedFiles.map((f) => ({
-    heading: f.heading,
-    body: stripAgentMarkupForDisplay(fs.readFileSync(f.absPath, 'utf8'))
-  }))
+  const sections = matchedFiles.map((f) => {
+    const raw = fs.readFileSync(f.absPath, 'utf8')
+    if (targetCategory === 'prose' && countSubstantiveBodyChars(raw) === 0) {
+      throw new Error(`章节为空或尚未写作：${f.relPath}`)
+    }
+    return { heading: f.heading, body: stripAgentMarkupForDisplay(raw.replace(/<!--[\s\S]*?-->/g, '')) }
+  })
 
   if (params.format === 'docx') {
     const runner = new PythonRunner(new SkillLoader())
@@ -512,11 +571,10 @@ export async function exportProjectEnhanced(params: {
   }
 
   if (params.format === 'txt') {
-    const outTxtPath = path.join(deliveryDir, `《${safeTitle}》_${scopeLabel}.txt`)
     const content = sections
       .map((s) => `${s.heading}\n\n${s.body}`)
       .join('\n\n====================\n\n')
-    fs.writeFileSync(outTxtPath, content, 'utf8')
+    const outTxtPath = writeFreshExport(deliveryDir, `《${safeTitle}》_${scopeLabel}.txt`, content)
     return {
       ok: true,
       outputPath: outTxtPath,
@@ -528,8 +586,7 @@ export async function exportProjectEnhanced(params: {
   // PDF export
   const html = renderBookHtml(params.title, scopeLabel, sections)
   const pdfBuffer = await renderHtmlToPdf(html)
-  const outPdfPath = path.join(deliveryDir, `《${safeTitle}》_${scopeLabel}.pdf`)
-  fs.writeFileSync(outPdfPath, pdfBuffer)
+  const outPdfPath = writeFreshExport(deliveryDir, `《${safeTitle}》_${scopeLabel}.pdf`, pdfBuffer)
 
   return {
     ok: true,

@@ -388,13 +388,15 @@ describe('InsGroupEngine', () => {
       if (member.role === 'writer') {
         return '# 第一节\n孤舟夜泊江心，雾色沉沉。'
       }
-      return '{"passed": true, "summary": "一审通过", "issues": []}'
+      return '{"verdict": "PASS", "summary": "一审通过", "issues": []}'
     })
 
     const session = engine.createSession({
       creationParams: {
         mode: 'short-webnovel',
         reviewMode: 'single',
+        deliveryBatchMode: 'custom-chapters',
+        deliveryChapterCount: 1,
         teamEnabled: false
       }
     })

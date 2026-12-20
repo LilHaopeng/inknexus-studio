@@ -269,7 +269,7 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
         if (p.userPrompt.includes('继续写第2章')) {
           return '收到，立即安排作者撰写第 2 章并组织审查。\n<inknexus_dispatch>{"goal":"续写第2章核心冲突","needsWorldArchitect":false,"needsOutlineArchitect":false,"needsWriter":true,"needsReview":true}</inknexus_dispatch>'
         }
-        return '好的，方案如下：\n<inknexus_confirm_plan>{"title":"盐港暗潮","mode":"short-webnovel","subTemplate":"short-flash","reviewMode":"single","targetWordCount":20000,"deliveryBatchMode":"custom-chapters","deliveryChapterCount":2,"chapterAllocationMode":"by-chapter-count","plannedChapterCount":8,"needsWorldArchitect":true,"needsOutlineArchitect":true,"summary":"盐港暗潮企划"}</inknexus_confirm_plan>'
+        return '好的，方案如下：\n<inknexus_confirm_plan>{"title":"盐港暗潮","mode":"short-webnovel","subTemplate":"short-flash","reviewMode":"single","targetWordCount":20000,"deliveryBatchMode":"custom-chapters","deliveryChapterCount":1,"chapterAllocationMode":"by-chapter-count","plannedChapterCount":8,"needsWorldArchitect":true,"needsOutlineArchitect":true,"summary":"盐港暗潮企划"}</inknexus_confirm_plan>'
       }
       if (p.member.role === 'world-architect') {
         return '核心规则：盐引不可伪造，潮汐每六小时封港。'
@@ -323,11 +323,11 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
     expect(proseReviewerCall.readOnlyTools).toBe(true)
     expect(proseReviewerCall.systemPrompt).toContain('单独审查')
     expect(proseReviewerCall.systemPrompt).toContain('统一审查规范')
-    // Disk-path review handoff: passes target directory & .md file path instead of copying full prose into chat prompt
+    // Review the staged version, even if a local file is stale or inaccessible.
     expect(proseReviewerCall.userPrompt).toContain('待审目标目录与磁盘 .md 文件清单')
     expect(proseReviewerCall.userPrompt).toContain('正文/')
     expect(proseReviewerCall.userPrompt).toContain('正文/01_第一节_开篇.md')
-    expect(proseReviewerCall.userPrompt).not.toContain('DISK_MARKER_PROSE')
+    expect(proseReviewerCall.userPrompt).toContain('DISK_MARKER_PROSE')
 
     // Writing completion auto-delivers a valid .docx card in the final delivery message
     const delivMsg = [...confirmed.messages].reverse().find((m) => m.docxDeliverable)
@@ -345,6 +345,8 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
     expect(outlineCall.userPrompt).not.toContain('请开始撰写正文')
 
     // Follow-up turn must dispatch writer + reviewer1 without Coordinator writing prose
+    const first = path.join(confirmed.activeProjectRoot!, '正文/01_第一节_开篇.md')
+    const original = fs.readFileSync(first, 'utf8')
     const preLen = calls.length
     const followUp = await engine.runCoordinatorTurn({
       sessionId: sess.id,
@@ -352,6 +354,8 @@ describe('On-Demand Engineers, Peer Consultation, Follow-up Dispatch & Disk Revi
     })
     const followSeq = calls.slice(preLen).map((c) => c.role)
     expect(followSeq).toEqual(['coordinator', 'writer', 'reviewer1'])
+    expect(fs.readFileSync(first, 'utf8')).toBe(original)
+    expect(fs.readFileSync(path.join(confirmed.activeProjectRoot!, '正文/第002章.md'), 'utf8')).toContain('DISK_MARKER_PROSE')
     expect(followUp.assistantMessage.content).not.toContain('inknexus_dispatch')
     expect(confirmed.members.some((m) => m.displayName === '世界观工程师')).toBe(true)
   })
@@ -411,7 +415,7 @@ describe('Bundled Creative Skills Review Standards & Sync Cleanliness', () => {
     }
   })
 
-  it('falls back to targeted inline prose ONLY when a reviewer reports inability to read local disk files', async () => {
+  it('supplies the staged text up front and retries without disk references on missing file access', async () => {
     const reviewerPrompts: string[] = []
     let reviewCalls = 0
 
@@ -438,12 +442,13 @@ describe('Bundled Creative Skills Review Standards & Sync Cleanliness', () => {
     const done = await engine.confirmPlanAndDispatch({
       sessionId: sess.id,
       confirmCardId: t1.confirmCard!.id,
-      overrides: { reviewMode: 'single' }
+      overrides: { reviewMode: 'single', deliveryBatchMode: 'custom-chapters', deliveryChapterCount: 1 }
     })
 
     expect(reviewCalls).toBe(2)
     expect(reviewerPrompts[0]).toContain('待审目标目录与磁盘 .md 文件清单')
-    expect(reviewerPrompts[0]).not.toContain('INLINE_FALLBACK_TOKEN')
+    expect(reviewerPrompts[0]).toContain('INLINE_FALLBACK_TOKEN')
+    expect(reviewerPrompts[1]).not.toContain('待审目标目录与磁盘 .md 文件清单')
     expect(reviewerPrompts[1]).toContain('INLINE_FALLBACK_TOKEN')
     expect(done.messages.some((m) => Boolean(m.docxDeliverable))).toBe(true)
   })

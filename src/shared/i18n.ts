@@ -61,7 +61,7 @@ const DICT = {
     'crew.state.stopped': '已停',
 
     'workspace.title': '工作区',
-    'workspace.subtitle': '目前正在活跃协作的小说与剧本',
+    'workspace.subtitle': '批量启动小说与剧本，跟踪各作品的进度和验收结果',
     'workspace.activeSection': '实时协作与状态追踪（{count}）',
     'workspace.emptyActive': '当前暂无活跃写作或审查中的小说；在创作大厅发起项目并启动写作后，实时进度将在此同步显示。',
     'workspace.backToChat': '回到对话',
@@ -136,7 +136,7 @@ const DICT = {
     'crew.state.stopped': '已停',
 
     'workspace.title': '工作區',
-    'workspace.subtitle': '目前正在活躍協作的小說與劇本',
+    'workspace.subtitle': '批次啟動小說與劇本，追蹤各作品的進度與驗收結果',
     'workspace.activeSection': '即時協作與狀態追蹤（{count}）',
     'workspace.emptyActive': '目前暫無活躍寫作或審查中的小說；在專案大廳發起並啟動創作後，即時進度將在此同步顯示。',
     'workspace.backToChat': '回到對話',
@@ -211,7 +211,7 @@ const DICT = {
     'crew.state.stopped': 'Stopped',
 
     'workspace.title': 'Workspace',
-    'workspace.subtitle': 'Active collaborating novels and scripts right now',
+    'workspace.subtitle': 'Launch batches of novels and scripts and track progress and approvals',
     'workspace.activeSection': 'Live Collaboration Tracker ({count})',
     'workspace.emptyActive': 'No actively writing or reviewing works right now. Start a creation workflow in Projects to monitor live progress here.',
     'workspace.backToChat': 'Back to Chat',

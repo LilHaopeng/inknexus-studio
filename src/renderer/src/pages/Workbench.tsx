@@ -35,6 +35,7 @@ import type {
 import { stripAgentMarkupForDisplay } from '@shared/agent-markup-filter'
 import { isProjectBeingEditedByAgent } from '@shared/workspace-activity'
 import { useStudioStore } from '../store/useStudioStore'
+import { applyEditorRevision, flushEditor, reloadEditorFile, reportSaveError, saveEditorFile, useEditorAutosave } from '../store/editor-files'
 import { OfficeEditor } from '../components/editor/OfficeEditor'
 import { VersionDrawer } from '../components/editor/VersionDrawer'
 import { ExportModal } from '../components/editor/ExportModal'
@@ -74,7 +75,6 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     openTabs,
     activeTabRelPath,
     openOrFocusTab,
-    updateTabContent,
     setAnnotations,
     annotations,
     setPendingProposal,
@@ -104,7 +104,6 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       openTabs: s.openTabs,
       activeTabRelPath: s.activeTabRelPath,
       openOrFocusTab: s.openOrFocusTab,
-      updateTabContent: s.updateTabContent,
       setAnnotations: s.setAnnotations,
       annotations: s.annotations,
       setPendingProposal: s.setPendingProposal,
@@ -149,7 +148,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
   const [completeModalCat, setCompleteModalCat] = useState<AssetCategoryKey | null>(null)
   const [outlineToProseRelPath, setOutlineToProseRelPath] = useState<string | null>(null)
 
-  const lastAutoSnapshotAt = useRef<Record<string, number>>({})
+  useEditorAutosave(activeProject, openTabs)
   const activeTab = openTabs.find((t) => t.relPath === activeTabRelPath)
 
   const fileAnnotations = useMemo(
@@ -186,54 +185,15 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     }
     if (wasAgentLockedRef.current && activeProject && activeTabRelPath) {
       wasAgentLockedRef.current = false
-      void window.inknexus.projects
-        .readFile(activeProject.rootPath, activeTabRelPath)
-        .then(({ content }) => {
-          updateTabContent(activeTabRelPath, content, true)
-        })
-        .catch(() => {})
+      void reloadEditorFile(activeProject, activeTabRelPath).catch(reportSaveError)
     }
-  }, [agentEditingLock.locked, activeProject, activeTabRelPath, updateTabContent])
-
-  // Workspace auto-save: persist edits after 1s debounce (with periodic snapshots)
-  useEffect(() => {
-    if (!activeProject || !activeTab || !activeTab.dirty || activeTab.locked) return
-    const timer = setTimeout(() => {
-      const state = useStudioStore.getState()
-      const current = state.openTabs.find((t) => t.relPath === activeTab.relPath)
-      if (!current || !current.dirty || current.locked || !state.activeProject) return
-      const now = Date.now()
-      const lastSnap = lastAutoSnapshotAt.current[current.relPath] ?? 0
-      const shouldSnap = now - lastSnap > 180_000
-      if (shouldSnap) lastAutoSnapshotAt.current[current.relPath] = now
-      void window.inknexus.projects
-        .writeFile(state.activeProject.rootPath, current.relPath, current.content, shouldSnap)
-        .then(() => {
-          updateTabContent(current.relPath, current.content, true)
-        })
-        .catch(() => {})
-    }, 1000)
-    return () => clearTimeout(timer)
-  }, [activeProject, activeTab?.relPath, activeTab?.content, activeTab?.dirty, activeTab?.locked, updateTabContent])
+  }, [agentEditingLock.locked, activeProject, activeTabRelPath])
 
   const openFile = async (relPath: string, name?: string) => {
     if (!activeProject) return
-    const currentTab = openTabs.find((t) => t.relPath === activeTabRelPath)
-    if (currentTab && currentTab.dirty && !currentTab.locked) {
-      try {
-        await window.inknexus.projects.writeFile(
-          activeProject.rootPath,
-          currentTab.relPath,
-          currentTab.content,
-          false
-        )
-        updateTabContent(currentTab.relPath, currentTab.content, true)
-      } catch {
-        // ignore flush error on tab switch
-      }
-    }
     try {
       const { content } = await window.inknexus.projects.readFile(activeProject.rootPath, relPath)
+      if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
       const locked = canonLocks.includes(relPath)
       openOrFocusTab({
         relPath,
@@ -248,7 +208,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
         relPath,
         activeProject.mode
       )
-      setContextSlices(slices)
+      if (useStudioStore.getState().activeProject?.id === activeProject.id) setContextSlices(slices)
     } catch (err) {
       toast.error(`打开文件失败：${err instanceof Error ? err.message : String(err)}`)
     }
@@ -259,8 +219,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     const tab = openTabs.find((t) => t.relPath === activeTabRelPath)
     if (!tab) return
     try {
-      await window.inknexus.projects.writeFile(activeProject.rootPath, tab.relPath, tab.content, true)
-      updateTabContent(tab.relPath, tab.content, true)
+      await saveEditorFile(activeProject, tab.relPath, true)
       toast.success(`已保存 ${tab.name}`)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -270,16 +229,14 @@ export const Workbench: React.FC<WorkbenchProps> = ({
   const handleToggleLock = async () => {
     if (!activeProject || !activeTabRelPath) return
     const currentlyLocked = canonLocks.includes(activeTabRelPath)
+    if (!currentlyLocked && !(await flushEditor())) return
     const nextLocks = await window.inknexus.canon.set(
       activeProject.rootPath,
       activeTabRelPath,
       !currentlyLocked
     )
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setCanonLocks(nextLocks)
-    const tab = openTabs.find((t) => t.relPath === activeTabRelPath)
-    if (tab) {
-      openOrFocusTab({ ...tab, locked: !currentlyLocked })
-    }
     toast.success(!currentlyLocked ? '已锁定为正典只读' : '已解除正典锁定')
   }
 
@@ -312,6 +269,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       createdAt: Date.now()
     }
     const next = await window.inknexus.annotations.upsert(activeProject.rootPath, thread)
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
     setRightTab('annotations')
     toast.success('批注已保存至右侧批注栏')
@@ -335,12 +293,14 @@ export const Workbench: React.FC<WorkbenchProps> = ({
   const handleResolveAnn = async (annId: string, resolved: boolean) => {
     if (!activeProject) return
     const next = await window.inknexus.annotations.resolve(activeProject.rootPath, annId, resolved)
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
   }
 
   const handleDeleteAnn = async (annId: string) => {
     if (!activeProject) return
     const next = await window.inknexus.annotations.delete(activeProject.rootPath, annId)
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
   }
 
@@ -352,6 +312,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       body: replyText.trim(),
       createdAt: Date.now()
     })
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
     setReplyText('')
     setReplyTargetId(null)
@@ -373,6 +334,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       createdAt: Date.now()
     }
     const next = await window.inknexus.annotations.upsert(activeProject.rootPath, tempAnn)
+    if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
     setAnnotations(next)
     handoffAnnotationsToMainChat([tempAnn])
   }
@@ -396,17 +358,12 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     if (!activeProject || !activeTabRelPath) return
     const tab = openTabs.find((t) => t.relPath === activeTabRelPath)
     if (!tab) return
-    await window.inknexus.snapshots.create(
-      activeProject.rootPath,
-      tab.relPath,
-      tab.content,
-      'ai-before-apply',
-      '采纳 AI 修订对比前自动快照'
-    )
-    await window.inknexus.projects.writeFile(activeProject.rootPath, tab.relPath, finalText, false)
-    updateTabContent(tab.relPath, finalText, true)
-    setPendingProposal(null)
-    toast.success('已应用修订并自动存档前版快照')
+    try {
+      await applyEditorRevision(activeProject, tab.relPath, finalText)
+      toast.success('已应用修订并自动存档前版快照')
+    } catch (err) {
+      reportSaveError(err)
+    }
   }
 
   const handleRunLint = async () => {
@@ -416,13 +373,15 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     }
     setReviewBusy(true)
     try {
+      if (!(await flushEditor())) return
       const report = await window.inknexus.python.lint(
         activeProject.rootPath,
         activeTabRelPath,
         activeProject.mode
       )
-      setLintReport(report)
       const history = await window.inknexus.reviews.list(activeProject.rootPath)
+      if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
+      setLintReport(report)
       setReviewHistory(history)
       setRightTab('review')
       toast.info(`体检完成：${report.status}`)
@@ -451,6 +410,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       updatedAt: Date.now()
     })
     try {
+      if (!(await flushEditor())) return
       const history = await window.inknexus.reviews.runChapter({
         projectRoot: activeProject.rootPath,
         relPath: activeTabRelPath,
@@ -459,9 +419,11 @@ export const Workbench: React.FC<WorkbenchProps> = ({
         reviewMode: mode,
         selection: revSel
       })
+      if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
       setReviewHistory(history)
       setRightTab('review')
-      toast.success('本章审查完成，报告已归档至右侧面板')
+      if (history[0]?.verdict === 'UNKNOWN') toast.warning('本章审查未完成，请查看报告中的待核验项')
+      else toast.success('本章审查完成，报告已归档至右侧面板')
     } catch (err) {
       toast.error(`审查本章失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
@@ -494,6 +456,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       updatedAt: Date.now()
     })
     try {
+      if (!(await flushEditor())) return
       const history = await window.inknexus.reviews.runFullBook({
         projectRoot: activeProject.rootPath,
         mode: activeProject.mode,
@@ -501,9 +464,11 @@ export const Workbench: React.FC<WorkbenchProps> = ({
         reviewMode: chosenMode,
         selection: revSel
       })
+      if (useStudioStore.getState().activeProject?.id !== activeProject.id) return
       setReviewHistory(history)
       setRightTab('review')
-      toast.success('全文审查完成，最新报告已置顶显示')
+      if (history[0]?.verdict === 'UNKNOWN') toast.warning('全文审查未完成，请查看报告中的未核验文件')
+      else toast.success('全文审查完成，最新报告已置顶显示')
     } catch (err) {
       toast.error(`全文审查失败：${err instanceof Error ? err.message : String(err)}`)
     } finally {
@@ -554,6 +519,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
     try {
       const pickedDir = await window.inknexus.projects.pickExportDir(activeProject.rootPath)
       if (!pickedDir) return
+      if (useStudioStore.getState().activeProject?.id !== activeProject.id || !(await flushEditor())) return
       const res = await window.inknexus.projects.exportAssets({
         projectRoot: activeProject.rootPath,
         title: activeProject.title,
@@ -724,7 +690,11 @@ export const Workbench: React.FC<WorkbenchProps> = ({
             <button
               type="button"
               onClick={() => {
-                void openFile(externalChangedRelPath)
+                if (openTabs.some((tab) => tab.relPath === externalChangedRelPath)) {
+                  void reloadEditorFile(activeProject, externalChangedRelPath, true).catch(reportSaveError)
+                } else {
+                  void openFile(externalChangedRelPath)
+                }
                 setExternalChangedRelPath(null)
               }}
               className="inline-flex items-center gap-1 font-semibold underline"
@@ -824,7 +794,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                             ? '通过'
                             : latestReview.verdict === 'WARN'
                               ? '提醒'
-                              : '建议修订'}
+                              : latestReview.verdict === 'UNKNOWN' ? '待核验' : '建议修订'}
                         </span>
                       </div>
                     )}
@@ -1319,7 +1289,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                                     ? '通过'
                                     : entry.verdict === 'WARN'
                                       ? '提醒'
-                                      : '建议修订'}
+                                      : entry.verdict === 'UNKNOWN' ? '待核验' : '建议修订'}
                                 </span>
                               </div>
 
@@ -1333,6 +1303,12 @@ export const Workbench: React.FC<WorkbenchProps> = ({
                                       ? '本章审查'
                                       : '快速体检'}
                                 </span>
+                                {entry.coverage && (
+                                  <span title={entry.coverage.incomplete.join('、')}>
+                                    送审 {entry.coverage.files.length} 篇 · {entry.coverage.ranges.filter((r) => r.verified).length} 段返回结论
+                                    {entry.coverage.incomplete.length > 0 && ` · 待核验 ${entry.coverage.incomplete.length} 篇`}
+                                  </span>
+                                )}
                                 {entry.reviewerNames.length > 0 && (
                                   <>
                                     <span>·</span>
@@ -1466,12 +1442,7 @@ export const Workbench: React.FC<WorkbenchProps> = ({
       <VersionDrawer
         open={versionDrawerOpen}
         onClose={() => setVersionDrawerOpen(false)}
-        onRestored={(restored) => {
-          if (activeTabRelPath) {
-            updateTabContent(activeTabRelPath, restored, true)
-            toast.success('已从快照恢复（恢复前已自动备份当前版本）')
-          }
-        }}
+        onRestored={() => toast.success('已从快照恢复（恢复前已自动备份当前版本）')}
       />
 
       <ExportModal

@@ -374,7 +374,8 @@ describe('Full Streaming, Web Search SSRF, Dynamic Workflow Steps, Timers & Shor
     const confirmId = turn1.confirmCard!.id
     const afterConfirm = await engine.confirmPlanAndDispatch({
       sessionId: s.id,
-      confirmCardId: confirmId
+      confirmCardId: confirmId,
+      overrides: { deliveryBatchMode: 'custom-chapters', deliveryChapterCount: 1 }
     })
     const deliveryMsg = afterConfirm.messages[afterConfirm.messages.length - 1]
     expect(deliveryMsg.workflowSteps?.some((w) => w.status === 'revise')).toBe(true)

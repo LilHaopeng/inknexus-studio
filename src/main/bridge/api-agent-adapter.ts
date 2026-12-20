@@ -714,17 +714,11 @@ export class ApiAgentRunner {
               originalText = fs.readFileSync(abs, 'utf8')
             }
             if (req.permissionMode === 'auto-write') {
-              if (originalText) {
-                this.store.createSnapshot(
-                  req.projectRoot,
-                  abs,
-                  originalText,
-                  'ai-before-apply',
-                  `AI 自动写入前快照：${summary}`
-                )
-              }
-              fs.mkdirSync(path.dirname(abs), { recursive: true })
-              this.projectManager.writeFile(req.projectRoot, relPath, newContent)
+              this.projectManager.writeFile(req.projectRoot, relPath, newContent, {
+                expectedContent: fs.existsSync(abs) ? originalText : null,
+                automated: true,
+                snapshot: { source: 'ai-before-apply', summary: 'AI 自动写入前快照：' + summary }
+              })
               recordToolEnd(cid, 'propose_file_edit', `已写入 ${relPath}`)
               return `已写入文件 ${relPath}（已自动保存前置快照）。`
             }
@@ -838,6 +832,7 @@ export class ApiAgentRunner {
     })
 
     let fullText = ''
+    let finishReason: string | undefined
     let thinkingText = ''
     let lastTelemetryEmitAt = 0
     let hasExactTelemetry = false
@@ -940,6 +935,7 @@ export class ApiAgentRunner {
             req.onEvent({ requestId: req.requestId, type: 'telemetry', telemetry: stepTelemetry })
           }
         } else if (part.type === 'finish') {
+          finishReason = part.finishReason
           if (part.usage) {
             if (typeof part.usage.promptTokens === 'number' && Number.isFinite(part.usage.promptTokens)) {
               promptTokens = part.usage.promptTokens
@@ -1019,6 +1015,6 @@ export class ApiAgentRunner {
 
     const durationMs = Math.max(Date.now() - startedAt, 1)
     req.onEvent({ requestId: req.requestId, type: 'done', fullText, thinkingText })
-    return { fullText, thinkingText, toolLogs, durationMs }
+    return { fullText, thinkingText, toolLogs, durationMs, finishReason }
   }
 }

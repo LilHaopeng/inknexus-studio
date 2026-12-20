@@ -100,11 +100,9 @@ export function deriveActiveWorksFromSessions(
   }
 
   for (const sess of sessions) {
-    const roots = sess.projectRoots.length > 0
-      ? sess.projectRoots
-      : sess.activeProjectRoot
-        ? [sess.activeProjectRoot]
-        : []
+    const roots = sess.activeProjectRoot
+      ? [sess.activeProjectRoot]
+      : sess.projectRoots.length === 1 ? sess.projectRoots : []
     const { stage, activeRole, statusLabel, workingCount } = inferStageFromSession(sess)
     const steps =
       sess.liveWorkflowSteps && sess.liveWorkflowSteps.length > 0
@@ -196,9 +194,8 @@ export function isProjectBeingEditedByAgent(
   if (!norm) return { locked: false, reason: '' }
 
   for (const sess of sessions) {
-    const touchesProject =
-      normalizeRootPathKey(sess.activeProjectRoot) === norm ||
-      sess.projectRoots.some((r) => normalizeRootPathKey(r) === norm)
+    const target = sess.activeProjectRoot ?? (sess.projectRoots.length === 1 ? sess.projectRoots[0] : undefined)
+    const touchesProject = normalizeRootPathKey(target) === norm
     if (!touchesProject) continue
 
     const editingMember = sess.members.find(

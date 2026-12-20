@@ -16,6 +16,7 @@ import {
 import heroMascot from '../assets/brand/hero-mascot.png'
 import navLogo from '../assets/brand/nav-logo.png'
 import { USER_AGREEMENT_SECTIONS, USER_AGREEMENT_TITLE } from '@shared/user-agreement'
+import { APP_VERSION } from '@shared/app-version'
 
 type InstallerStage = 'welcome' | 'options' | 'installing' | 'complete'
 
@@ -35,7 +36,7 @@ const STEPS: Array<{ id: 'prepare' | 'copy' | 'configure' | 'done'; label: strin
 
 export const InstallerApp: React.FC = () => {
   const [stage, setStage] = useState<InstallerStage>('welcome')
-  const [version, setVersion] = useState('1.0.0')
+  const [version, setVersion] = useState(APP_VERSION)
   const [author, setAuthor] = useState('@LilHaopeng')
   const [repoUrl, setRepoUrl] = useState('https://github.com/LilHaopeng/inknexus-studio')
 

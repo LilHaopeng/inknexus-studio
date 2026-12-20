@@ -181,7 +181,7 @@ export class NovelToolExecutor {
     content: string,
     summary: string,
     role = 'writer',
-    options?: { mode?: 'write' | 'diff-only' }
+    options?: { mode?: 'write' | 'diff-only'; expectedContent?: string | null }
   ): NovelWriteAssetResult {
     const absPath = this.projectManager.assertInsideProject(projectRoot, relPath)
     const exists = fs.existsSync(absPath)
@@ -193,8 +193,7 @@ export class NovelToolExecutor {
     }
 
     const normRelPath = relPath.replace(/\\/g, '/')
-    const locks = new Set(this.store.listCanonLocks(projectRoot).map((item) => item.replace(/\\/g, '/')))
-    const isLocked = locks.has(normRelPath)
+    const isLocked = this.projectManager.isCanonLocked(projectRoot, normRelPath)
     const originalText = exists ? fs.readFileSync(absPath, 'utf8') : ''
 
     if (isLocked) {
@@ -238,20 +237,12 @@ export class NovelToolExecutor {
       }
     }
 
-    let snapshotted = false
-    if (exists) {
-      this.store.createSnapshot(
-        projectRoot,
-        absPath,
-        originalText,
-        'ai-before-apply',
-        `[${role}] 写入前快照：${summary || normRelPath}`
-      )
-      snapshotted = true
-    }
-
-    fs.mkdirSync(path.dirname(absPath), { recursive: true })
-    this.projectManager.writeFile(projectRoot, normRelPath, content)
+    this.projectManager.writeFile(projectRoot, normRelPath, content, {
+      automated: true,
+      expectedContent: options?.expectedContent !== undefined ? options.expectedContent : exists ? originalText : null,
+      snapshot: { source: 'ai-before-apply', summary: `[${role}] 写入前快照：${summary || normRelPath}` }
+    })
+    const snapshotted = exists && content !== originalText
 
     return {
       relPath: normRelPath,

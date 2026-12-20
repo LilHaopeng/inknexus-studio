@@ -46,6 +46,7 @@ import type {
   WorldOutlineReviewPolicy
 } from '@shared/types'
 import { REASONING_LABELS } from '@shared/model-families'
+import { autoPlanNotice } from '@shared/batch-plans'
 import { useI18n } from '../../i18n'
 import {
   CHAPTER_ALLOCATION_OPTIONS,
@@ -241,6 +242,13 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
     chapterAllocationMode: selectedAllocMode,
     plannedChapterCount: selectedPlannedChapters,
     wordsPerChapter: selectedWordsPerChapter
+  })
+  const invocationNotice = autoPlanNotice({
+    mode: payload.mode,
+    deliveryBatchMode: selectedBatchMode,
+    chapterAllocationMode: selectedAllocMode,
+    targetWordCount: selectedWords,
+    wordCountToleranceMode: selectedTolMode
   })
 
   return (
@@ -649,6 +657,7 @@ export const ConfirmPlanCard: React.FC<ConfirmPlanCardProps> = ({
             className="w-full rounded-xl border border-border bg-surface-raised px-3 py-2 text-xs text-text-primary outline-none focus:border-accent"
           />
 
+          {invocationNotice && <p className="rounded-lg bg-accent-soft px-3 py-2 text-xs leading-5 text-text-primary" data-testid="auto-plan-estimate">{invocationNotice}</p>}
           <div className="flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"

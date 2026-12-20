@@ -11,6 +11,7 @@ import type {
 import { selectPreferredBackend, shouldAutoOpenOnboarding } from '@shared/agent-connect'
 import { getProjectLiveWork } from '@shared/workspace-activity'
 import { resolveRememberedSessionSelection, useStudioStore } from './store/useStudioStore'
+import { flushEditor, guardWindowExit } from './store/editor-files'
 import { AuroraBackdrop } from './components/ui/AuroraBrand'
 import { TitleBar } from './components/shell/TitleBar'
 import { GlobalNav } from './components/shell/GlobalNav'
@@ -44,7 +45,6 @@ export const App: React.FC = () => {
     setLocalAgents,
     setApiConfigs,
     setSwarmJobs,
-    setPendingProposal,
     setExternalChangedRelPath,
     setReviewHistory,
     setSkillRegistry,
@@ -74,7 +74,6 @@ export const App: React.FC = () => {
       setLocalAgents: s.setLocalAgents,
       setApiConfigs: s.setApiConfigs,
       setSwarmJobs: s.setSwarmJobs,
-      setPendingProposal: s.setPendingProposal,
       setExternalChangedRelPath: s.setExternalChangedRelPath,
       setReviewHistory: s.setReviewHistory,
       setSkillRegistry: s.setSkillRegistry,
@@ -99,6 +98,11 @@ export const App: React.FC = () => {
   const [commandOpen, setCommandOpen] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
 
+  useEffect(() => {
+    window.addEventListener('beforeunload', guardWindowExit)
+    return () => window.removeEventListener('beforeunload', guardWindowExit)
+  }, [])
+
   const launchProject = async (params: {
     projectRoot: string
     entryRelPath?: string
@@ -110,6 +114,7 @@ export const App: React.FC = () => {
     const proj = scanned.find((p: { rootPath: string }) => p.rootPath.toLowerCase() === params.projectRoot.toLowerCase())
     if (!proj) return
 
+    if (!(await flushEditor())) return
     setActiveProject(proj)
     const [tree, locks, anns, history, reviews] = await Promise.all([
       window.inknexus.projects.assets(proj.rootPath),
@@ -118,6 +123,7 @@ export const App: React.FC = () => {
       window.inknexus.chat.getHistory(proj.rootPath),
       window.inknexus.reviews.list(proj.rootPath)
     ])
+    if (useStudioStore.getState().activeProject?.id !== proj.id) return
     setAssets(tree)
     setCanonLocks(locks)
     setAnnotations(anns)
@@ -133,6 +139,7 @@ export const App: React.FC = () => {
     if (targetRel) {
       try {
         const { content } = await window.inknexus.projects.readFile(proj.rootPath, targetRel)
+        if (useStudioStore.getState().activeProject?.id !== proj.id) return
         openOrFocusTab({
           relPath: targetRel,
           name: targetRel.split('/').pop() || targetRel,
@@ -142,6 +149,7 @@ export const App: React.FC = () => {
           locked: locks.includes(targetRel)
         })
         const slices = await window.inknexus.prompt.assembleContext(proj.rootPath, targetRel, proj.mode)
+        if (useStudioStore.getState().activeProject?.id !== proj.id) return
         setContextSlices(slices)
       } catch {
         // ignore missing initial file
@@ -271,12 +279,20 @@ export const App: React.FC = () => {
       setAppUpdateDownloadState(ev.percent >= 100 ? 'ready' : 'downloading', ev)
     })
     const unsubSwarm = window.inknexus.swarm.onUpdate((jobs) => setSwarmJobs(jobs))
-    const unsubExt = window.inknexus.projects.onExternalChange(({ relPath }) => setExternalChangedRelPath(relPath))
+    // The chat page unmounts when the author opens the queue or editor.
+    const unsubProduction = window.inknexus.swarmBoard.onSessionUpdate((session) => {
+      const store = useStudioStore.getState()
+      if (store.page !== 'home') store.upsertAgentSession(session)
+    })
+    const unsubExt = window.inknexus.projects.onExternalChange(({ projectRoot, relPath }) => {
+      if (useStudioStore.getState().activeProject?.rootPath === projectRoot) setExternalChangedRelPath(relPath)
+    })
     const unsubClose = window.inknexus.window.onCloseRequested(() => setCloseModalOpen(true))
     return () => {
       clearTimeout(updateTimer)
       unsubUpdateProgress()
       unsubSwarm()
+      unsubProduction()
       unsubExt()
       unsubClose()
     }
@@ -1333,7 +1349,6 @@ export const App: React.FC = () => {
       projectRoot: job.config.projectRoot,
       entryRelPath: job.config.targetRelPath
     })
-    if (job.proposal) setPendingProposal(job.proposal)
   }
 
   return (
@@ -1499,8 +1514,17 @@ export const App: React.FC = () => {
                                     onChange={async (e) => {
                                       const val = e.target.value as Exclude<ProjectCategory, 'unclassified'> | ''
                                       if (!val) return
-                                      const updatedList = await window.inknexus.projects.classify(p.rootPath, val)
-                                      setProjects(updatedList)
+                                      e.target.value = ''
+                                      const editing = useStudioStore.getState().activeProject?.id === p.id
+                                      if (editing && !(await flushEditor())) return
+                                      try {
+                                        const updatedList = await window.inknexus.projects.classify(p.rootPath, val)
+                                        if (useStudioStore.getState().activeProject?.id === p.id) setActiveProject(null)
+                                        setProjects(updatedList)
+                                      } catch (err) {
+                                        toast.error(err instanceof Error ? err.message : String(err))
+                                        return
+                                      }
                                       toast.success(
                                         `已将《${p.title}》归类并迁移至「${
                                           val === 'long-novel'
@@ -1572,6 +1596,7 @@ export const App: React.FC = () => {
         open={closeModalOpen}
         onCancel={() => setCloseModalOpen(false)}
         onConfirm={async (action, remember) => {
+          if (action === 'exit' && !(await flushEditor())) return
           setCloseModalOpen(false)
           if (remember) {
             setConfig(await window.inknexus.config.save({ closeBehavior: action }))
@@ -1613,6 +1638,7 @@ export const App: React.FC = () => {
               const refreshed = await window.inknexus.projects.scan()
               setProjects(refreshed)
               const archivedRoots = res.archivedProjects.map((p) => p.rootPath)
+              if (!archivedRoots.length) throw new Error('没有可供读取的归档作品')
               const titleList =
                 res.archivedProjects.map((p) => `《${p.title}》`).join('、') ||
                 `${items.length} 份文件`

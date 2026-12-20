@@ -45,6 +45,7 @@ import {
 import type { AnnotationCategory, AnnotationThread, DiffProposal } from '@shared/types'
 import { mergeHiddenAgentMetadata, splitHiddenAgentMetadata } from '@shared/agent-markup-filter'
 import { useStudioStore } from '../../store/useStudioStore'
+import { reportSaveError, saveEditorFile } from '../../store/editor-files'
 import { useContainerWidth } from '../../hooks/useContainerWidth'
 import { CommentMark } from './CommentMark'
 import { DiffReviewOverlay } from './DiffReviewOverlay'
@@ -129,8 +130,13 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
   const [commentBody, setCommentBody] = useState('')
   const [commentCat, setCommentCat] = useState<AnnotationCategory>('style')
   const isSyncingRef = useRef(false)
-  const activeTabRelRef = useRef(activeTabRelPath)
-  activeTabRelRef.current = activeTabRelPath
+  const projectId = activeProject?.id
+  const docKey = [projectId, activeTabRelPath, activeTab?.reloadNumber ?? 0].join('::')
+  useEffect(() => {
+    setSelectionState(null)
+    setCommentDraftOpen(false)
+    setCommentBody('')
+  }, [docKey])
   const lastLoadedKeyRef = useRef('')
   const hiddenHeaderRef = useRef('')
   const cleanDisplayRef = useRef(cleanDisplay)
@@ -158,13 +164,13 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
     editable: !effectiveLocked,
     content: activeTab ? (marked.parse(splitInitial.cleanBody || '', { async: false }) as string) : '',
     onUpdate: ({ editor: ed }) => {
-      const rel = activeTabRelRef.current
+      const rel = activeTabRelPath
       if (isSyncingRef.current || effectiveLocked || !rel || viewMode === 'source' || viewMode === 'cards') return
       const mdBody = turndown.turndown(ed.getHTML())
       const fullMd = cleanDisplayRef.current
         ? mergeHiddenAgentMetadata(hiddenHeaderRef.current, mdBody)
         : mdBody
-      updateTabContent(rel, fullMd)
+      updateTabContent(rel, fullMd, false, projectId)
     },
     onSelectionUpdate: ({ editor: ed }) => {
       const { from, to } = ed.state.selection
@@ -187,12 +193,12 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
         left: Math.max(12, Math.min(window.innerWidth - estBubbleWidth - 12, coords.left))
       })
     }
-  })
+  }, [docKey])
 
   // Sync active tab content into Tiptap ONLY when switching tab, toggling clean mode, or applying external/saved update without stealing focus during auto-save
   useEffect(() => {
     if (!editor || !activeTab) return
-    const tabKey = `${activeTabRelPath ?? ''}::${cleanDisplay ? '1' : '0'}::${effectiveLocked ? 'L' : 'U'}`
+    const tabKey = `${docKey}::${cleanDisplay ? '1' : '0'}::${effectiveLocked ? 'L' : 'U'}`
     const keyChanged = lastLoadedKeyRef.current !== tabKey
     lastLoadedKeyRef.current = tabKey
 
@@ -216,7 +222,7 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
     } finally {
       isSyncingRef.current = false
     }
-  }, [editor, activeTabRelPath, effectiveLocked, activeTab?.savedContent, cleanDisplay])
+  }, [editor, docKey, effectiveLocked, activeTab?.savedContent, cleanDisplay])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -308,7 +314,12 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation()
-                  closeTab(tab.relPath)
+                  if (!activeProject) return
+                  void saveEditorFile(activeProject, tab.relPath)
+                    .then(() => {
+                      if (useStudioStore.getState().activeProject?.id === activeProject.id) closeTab(tab.relPath)
+                    })
+                    .catch(reportSaveError)
                 }}
                 className="ml-0.5 rounded px-1 text-text-muted opacity-0 group-hover:opacity-100 hover:text-danger"
               >
@@ -864,13 +875,13 @@ export const OfficeEditor: React.FC<OfficeEditorProps> = React.memo(({
           <StructuredCardView
             markdown={activeTab.content}
             locked={effectiveLocked}
-            onChangeMarkdown={(next) => updateTabContent(activeTab.relPath, next)}
+            onChangeMarkdown={(next) => updateTabContent(activeTab.relPath, next, false, projectId)}
           />
         ) : viewMode === 'source' ? (
           <textarea
             disabled={effectiveLocked}
             value={activeTab.content}
-            onChange={(e) => updateTabContent(activeTab.relPath, e.target.value)}
+            onChange={(e) => updateTabContent(activeTab.relPath, e.target.value, false, projectId)}
             className={`mx-auto block h-full min-h-[420px] w-full max-w-[820px] resize-none rounded-xl border border-border bg-surface-raised font-mono text-sm leading-relaxed text-text-primary outline-none disabled:opacity-75 ${
               isCompact ? 'p-3' : 'p-6'
             }`}

@@ -87,8 +87,8 @@ const api = {
     assets: (projectRoot: string) => ipcRenderer.invoke('projects:assets', projectRoot),
     readFile: (projectRoot: string, relPath: string) =>
       ipcRenderer.invoke('projects:readFile', projectRoot, relPath) as Promise<{ content: string; mtimeMs: number }>,
-    writeFile: (projectRoot: string, relPath: string, content: string, createSnap = false) =>
-      ipcRenderer.invoke('projects:writeFile', projectRoot, relPath, content, createSnap),
+    writeFile: (projectRoot: string, relPath: string, content: string, createSnap = false, expectedContent?: string | null) =>
+      ipcRenderer.invoke('projects:writeFile', projectRoot, relPath, content, createSnap, expectedContent),
     createFile: (projectRoot: string, relPath: string, initial?: string) =>
       ipcRenderer.invoke('projects:createFile', projectRoot, relPath, initial),
     openFolder: (targetPath: string) => ipcRenderer.invoke('projects:openFolder', targetPath),
@@ -375,8 +375,8 @@ const api = {
     create: (projectRoot: string, relPath: string, content: string, source: 'manual' | 'ai-before-apply' | 'auto', summary: string) =>
       ipcRenderer.invoke('snapshots:create', projectRoot, relPath, content, source, summary),
     getContent: (projectRoot: string, snapshotId: string) => ipcRenderer.invoke('snapshots:getContent', projectRoot, snapshotId),
-    restore: (projectRoot: string, relPath: string, snapshotId: string) =>
-      ipcRenderer.invoke('snapshots:restore', projectRoot, relPath, snapshotId) as Promise<string>
+    restore: (projectRoot: string, relPath: string, snapshotId: string, expectedContent?: string) =>
+      ipcRenderer.invoke('snapshots:restore', projectRoot, relPath, snapshotId, expectedContent) as Promise<string>
   },
   python: {
     lint: (projectRoot: string, relPath: string, mode: CreationMode) =>
@@ -392,6 +392,8 @@ const api = {
     resume: (jobId: string) => ipcRenderer.invoke('swarm:resume', jobId),
     cancel: (jobId: string) => ipcRenderer.invoke('swarm:cancel', jobId),
     delete: (jobId: string) => ipcRenderer.invoke('swarm:delete', jobId),
+    resolveProposal: (id: string, proposalId: string, decision: 'applied' | 'rejected', text?: string) =>
+      ipcRenderer.invoke('swarm:resolveProposal', id, proposalId, decision, text) as Promise<void>,
     setConcurrency: (n: number) => ipcRenderer.invoke('swarm:setConcurrency', n),
     onUpdate: (cb: (jobs: SwarmJob[]) => void) => {
       const listener = (_: unknown, jobs: SwarmJob[]) => cb(jobs)
@@ -414,6 +416,7 @@ const api = {
     list: () => ipcRenderer.invoke('agentSessions:list') as Promise<AgentSessionRecord[]>,
     create: (params?: {
       title?: string
+      initialProjectRoots?: string[]
       mode?: CreationMode
       subTemplate?: SubTemplateId
       targetWordCount?: number
@@ -435,6 +438,8 @@ const api = {
       selection?: AgentSelection
     }) => ipcRenderer.invoke('agentSessions:create', params) as Promise<AgentSessionRecord>,
     get: (id: string) => ipcRenderer.invoke('agentSessions:get', id) as Promise<AgentSessionRecord | null>,
+    selectProject: (sessionId: string, root: string) =>
+      ipcRenderer.invoke('agentSessions:selectProject', sessionId, root) as Promise<AgentSessionRecord>,
     rename: (id: string, title: string) =>
       ipcRenderer.invoke('agentSessions:rename', id, title) as Promise<AgentSessionRecord>,
     duplicate: (id: string) =>
@@ -450,6 +455,8 @@ const api = {
       ipcRenderer.invoke('agentSessions:resolveApproval', id, approvalId, decision) as Promise<AgentSessionRecord>
   },
   swarmBoard: {
+    openCandidateFolder: (sessionId: string) =>
+      ipcRenderer.invoke('swarmBoard:openCandidateFolder', sessionId) as Promise<void>,
     sendCoordinatorTurn: (params: {
       sessionId: string
       userPrompt: string

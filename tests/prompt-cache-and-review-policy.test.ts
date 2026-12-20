@@ -558,8 +558,11 @@ describe('Flexible Review Rules (World/Outline Policy & Prose Review Timing)', (
       seq.push(p.member.role)
       if (p.member.role === 'world-architect') return '# 世界观\n核心规则清晰。'
       if (p.member.role === 'outline-architect') return '# 大纲\n三章剧情线完整。'
-      if (p.member.role === 'writer') return '# 第001章 序幕\n\n完整三章连写稿件内容。'
+      if (p.member.role === 'writer') return '# 本章\n\n本章正文标记' + seq.filter(role => role === 'writer').length
       if (p.member.role === 'reviewer1') {
+        if (seq.includes('writer')) {
+          for (const n of [1, 2, 3]) expect(p.userPrompt).toContain('本章正文标记' + n)
+        }
         return '```json\n{"verdict":"PASS","summary":"审查通过","issues":[]}\n```'
       }
       return 'OK'
@@ -598,6 +601,8 @@ describe('Flexible Review Rules (World/Outline Policy & Prose Review Timing)', (
       'reviewer1',
       'outline-architect',
       'reviewer1',
+      'writer',
+      'writer',
       'writer',
       'reviewer1'
     ])
